@@ -60,14 +60,16 @@
 在已安装 DSH 命令行的 PowerShell 中，将插件加入桌面配置：
 
 ```powershell
-dsh plugin --profile desktop add dsh-vdesktop@0.2.5
+dsh plugin --profile desktop add dsh-vdesktop@0.2.6
 ```
 
-也可以将命令中的 `dsh-vdesktop@0.2.5` 换成 [GitHub 安装包](https://github.com/DescartHsu/dsh-vdesktop/releases/download/v0.2.5/dsh-vdesktop-0.2.5.tgz)的下载地址。
+也可以将命令中的 `dsh-vdesktop@0.2.6` 换成 [GitHub 安装包](https://github.com/DescartHsu/dsh-vdesktop/releases/download/v0.2.6/dsh-vdesktop-0.2.6.tgz)的下载地址。
+
+0.2.6 修复插件后台连接与卸载的竞争：卸载等待子进程及通信管道关闭，启动中的调用在卸载后不会继续写入已关闭的管道；并发调用共用一个后台进程。连接中断时不会自动重放创建桌面、启动程序和输入操作，避免操作已经执行却因响应丢失而重复打开窗口；下一次调用可以重新连接。此版本只修改 `dsh-vdesktop`，不修改 DSH 主程序。
 
 0.2.5 修复 Windows 内更新或重新安装时的 `EPERM ... rename ... dsh-vdesktop_tmp_* -> dsh-vdesktop`：内置 Python 后台改用独立临时代码副本，后台及其启动的应用不再把插件安装目录当工作目录。卸载时会回收代码副本，自定义后台命令和工作目录保持原样。
 
-**首次从 0.2.4 或更早版本升级**：旧进程已经占用目录，新安装包还没运行，无法替旧进程释放锁。请先保存虚拟桌面中的工作、关闭其中的应用，完整退出 DSH，再用上面的命令安装 0.2.5。若仍提示目录占用，重启 Windows 后先不打开 DSH，执行安装命令，再启动 DSH。后续更新不再受内置后台工作目录占用影响。
+**首次从 0.2.4 或更早版本升级**：旧进程已经占用目录，新安装包还没运行，无法替旧进程释放锁。请先保存虚拟桌面中的工作、关闭其中的应用，完整退出 DSH，再用上面的命令安装 0.2.6。若仍提示目录占用，重启 Windows 后先不打开 DSH，执行安装命令，再启动 DSH。后续更新不再受内置后台工作目录占用影响。
 
 从 0.2.1 或 0.2.2 升级时，请先从「应用 → 退出」完整退出 DSH，再运行上面的安装命令。旧版在热卸载时可能继续占用插件目录；0.2.3 修复了这项资源清理。
 
@@ -90,7 +92,7 @@ Test-Path "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-vdesktop\pack
 若返回 `False`，保存工作并完整退出 DSH，再执行强制补装，修复安装中断留下的缺失文件或链接：
 
 ```powershell
-dsh plugin --profile desktop add dsh-vdesktop@0.2.5 --force --registry=https://registry.npmjs.org
+dsh plugin --profile desktop add dsh-vdesktop@0.2.6 --force --registry=https://registry.npmjs.org
 $installExit = $LASTEXITCODE
 $packagePresent = Test-Path "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-vdesktop\package.json"
 Write-Host "安装退出码: $installExit；插件文件存在: $packagePresent"

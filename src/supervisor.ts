@@ -54,16 +54,9 @@ export class SidecarSupervisor {
   }
 
   async call<T = unknown>(method: string, params?: unknown, timeoutMs?: number): Promise<T> {
-    if (!this.rpc.alive) await this.rpc.start();
-    try {
-      return await this.rpc.call<T>(method, params, timeoutMs);
-    } catch (e) {
-      if (!this.rpc.alive) {
-        await this.rpc.start();
-        return this.rpc.call<T>(method, params, timeoutMs);
-      }
-      throw e;
-    }
+    // A lost reply does not mean the action failed. Replaying create/launch/input
+    // can open duplicate windows or repeat clicks. Reconnect on the next call.
+    return this.rpc.call<T>(method, params, timeoutMs);
   }
 
   async shutdown(): Promise<void> {

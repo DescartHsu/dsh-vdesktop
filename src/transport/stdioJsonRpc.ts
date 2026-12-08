@@ -23,6 +23,8 @@ export class StdioJsonRpc extends EventEmitter {
   private pending = new Map<number, Pending>();
   private opts: StdioJsonRpcOptions;
   private starting: Promise<void> | null = null;
+  private closing: Promise<void> | null = null;
+  private stopping: Promise<void> | null = null;
   private stopped = false;
 
   constructor(opts: StdioJsonRpcOptions) {
@@ -31,14 +33,27 @@ export class StdioJsonRpc extends EventEmitter {
   }
 
   get alive(): boolean {
-    return !!this.proc && !this.proc.killed && this.proc.exitCode === null;
+    return !!this.proc && !this.proc.killed && this.proc.exitCode === null && this.proc.signalCode === null;
   }
 
   async start(): Promise<void> {
     if (this.stopped) throw new Error('sidecar transport is closed');
-    if (this.alive) return;
     if (this.starting) return this.starting;
-    this.starting = new Promise<void>((resolve, reject) => {
+    if (this.alive) return;
+    const starting = this.launch();
+    this.starting = starting;
+    try {
+      await starting;
+    } finally {
+      if (this.starting === starting) this.starting = null;
+    }
+  }
+
+  private async launch(): Promise<void> {
+    // A previous process's exit does not imply its pipe handles have closed.
+    if (this.closing) await this.closing;
+    if (this.stopped) throw new Error('sidecar transport is closed');
+    await new Promise<void>((resolve, reject) => {
       const proc = spawn(this.opts.command, this.opts.args, {
         cwd: this.opts.cwd,
         env: { ...process.env, ...(this.opts.env ?? {}) },
@@ -46,22 +61,24 @@ export class StdioJsonRpc extends EventEmitter {
         stdio: ['pipe', 'pipe', 'pipe'],
       });
       this.proc = proc;
+      const rl = createInterface({ input: proc.stdout });
+      this.closing = new Promise<void>((closed) => {
+        proc.once('close', () => {
+          rl.close();
+          if (this.proc === proc) this.proc = null;
+          closed();
+        });
+      });
       proc.once('error', (e) => {
-        this.starting = null;
-        if (proc.pid === undefined) this.proc = null;
+        this.rejectPending(e);
         reject(e);
       });
-      proc.once('spawn', () => { this.starting = null; resolve(); });
+      proc.once('spawn', () => { resolve(); });
       proc.once('exit', (code, signal) => {
-        this.proc = null;
-        for (const [id, p] of this.pending) {
-          clearTimeout(p.timer);
-          p.reject(new Error(`sidecar exited code=${code} signal=${signal}`));
-          this.pending.delete(id);
-        }
+        this.rejectPending(new Error(`sidecar exited code=${code} signal=${signal}`));
         this.emit('exit', { code, signal });
       });
-      const rl = createInterface({ input: proc.stdout });
+      proc.stdin.on('error', (error) => this.rejectPending(error));
       rl.on('line', (line) => {
         const trimmed = line.trim();
         if (!trimmed) return;
@@ -80,12 +97,21 @@ export class StdioJsonRpc extends EventEmitter {
       });
       proc.stderr.on('data', (b) => this.emit('stderr', String(b)));
     });
-    return this.starting;
+  }
+
+  private rejectPending(error: Error): void {
+    for (const pending of this.pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.pending.clear();
   }
 
   async call<T = unknown>(method: string, params?: unknown, timeoutMs?: number): Promise<T> {
     if (this.stopped) throw new Error('sidecar transport is closed');
-    if (!this.alive) await this.start();
+    await this.start();
+    // Disposal may have started while the spawn event was pending.
+    if (this.stopped) throw new Error('sidecar transport is closed');
     const proc = this.proc;
     if (!proc) throw new Error('sidecar not started');
     const id = ++seq;
@@ -107,15 +133,23 @@ export class StdioJsonRpc extends EventEmitter {
     });
   }
 
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
     this.stopped = true;
-    if (!this.proc) return;
+    return this.stopping ??= this.finishStop();
+  }
+
+  private async finishStop(): Promise<void> {
+    this.rejectPending(new Error('sidecar transport is closed'));
     const proc = this.proc;
-    await new Promise<void>((resolve) => {
-      const killT = setTimeout(() => proc.kill('SIGKILL'), 2000);
-      proc.once('close', () => { clearTimeout(killT); resolve(); });
-      proc.stdin.end();
-    });
-    this.proc = null;
+    if (proc) {
+      const killTimer = setTimeout(() => proc.kill('SIGKILL'), 2000);
+      try {
+        if (!proc.stdin.destroyed && !proc.stdin.writableEnded) proc.stdin.end();
+        await this.closing;
+      } finally {
+        clearTimeout(killTimer);
+      }
+    }
+    if (this.starting) await Promise.allSettled([this.starting]);
   }
 }
