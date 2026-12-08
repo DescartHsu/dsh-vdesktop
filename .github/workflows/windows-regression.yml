@@ -1,0 +1,37 @@
+name: Windows regression
+
+on:
+  push:
+    branches: [main, codex/dev]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: npm ci
+      - name: Install pnpm for package replacement regressions
+        shell: pwsh
+        run: |
+          npm install --global pnpm@11.28.5 --ignore-scripts --registry=https://registry.npmjs.org
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $pnpmRoot = Join-Path (npm root --global) 'pnpm'
+          $manifest = Get-Content (Join-Path $pnpmRoot 'package.json') -Raw | ConvertFrom-Json
+          $entry = Join-Path $pnpmRoot $manifest.bin.pnpm
+          if (!(Test-Path -LiteralPath $entry)) { throw 'pnpm entry point missing' }
+          "DSHV_PNPM_CLI=$entry" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - run: npm run build
+      - run: npm test

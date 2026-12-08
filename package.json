@@ -26,6 +26,7 @@
   },
   "scripts": {
     "build": "node scripts/build-ts.mjs",
+    "test": "node --test tests/*.mjs && python -m unittest discover -s tests -v",
     "dev-link": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-link.ps1"
   },
   "devDependencies": {

@@ -79,6 +79,31 @@ dsh plugin --profile desktop add dsh-vdesktop@0.2.5
 
 右下角的“虚拟桌面”按钮可以直接拖到窗口内其他位置，松手后会记住位置。单击按钮打开或收起面板。
 
+### 安装中断后显示“包不可用”
+
+`cannot resolve profile bundle "dsh-vdesktop"` 表示 DSH 找不到实际包文件。界面的“代码来源 0.2.5”只表示配置记录，不代表安装成功。先在 Windows PowerShell 检查：
+
+```powershell
+Test-Path "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-vdesktop\package.json"
+```
+
+若返回 `False`，保存工作并完整退出 DSH，再执行强制补装，修复安装中断留下的缺失文件或链接：
+
+```powershell
+dsh plugin --profile desktop add dsh-vdesktop@0.2.5 --force --registry=https://registry.npmjs.org
+$installExit = $LASTEXITCODE
+$packagePresent = Test-Path "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-vdesktop\package.json"
+Write-Host "安装退出码: $installExit；插件文件存在: $packagePresent"
+```
+
+仅在退出码为 `0` 且文件检查为 `True` 后重新打开 DSH；否则保留完整安装输出继续排查。自定义了 `DSH_HOME` 时，应使用错误信息中显示的实际 profile 路径检查。不要删除整个 `.dsh`、profile 或聊天记录。插件文件缺失时插件代码无法运行，不能依靠插件自启动来补装自己。
+
+### 回归验证
+
+在 Windows、Node.js 和 Python 环境运行 `npm ci`、`npm run build`、`npm test`。桌面生命周期测试仅创建唯一命名的测试桌面，不清扫用户桌面。
+
+设置 `DSHV_PNPM_CLI` 为 pnpm 的 JavaScript 入口绝对路径后，测试还会在临时 profile 中使用真实 pnpm，分别验证 `hoisted` 和 `isolated` 布局下的打包文件、运行中替换、安装记录保留但文件缺失、强制补装及入口导入。没有设置该变量时，这两项安装测试会明确跳过。Windows CI 设置此变量并执行完整测试。
+
 ## 使用
 
 ### 面板（VDesktopPanel）
