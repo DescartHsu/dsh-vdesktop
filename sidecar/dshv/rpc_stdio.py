@@ -63,7 +63,7 @@ def _ensure_default_desktop_handle():
     global _DEFAULT_DESKTOP_HANDLE
     if _DEFAULT_DESKTOP_HANDLE is None:
         try:
-            _DEFAULT_DESKTOP_HANDLE = win_desktop.open_desktop("Default")
+            _DEFAULT_DESKTOP_HANDLE = win_desktop.open_desktop("Default", DESKTOP_ALL)
         except Exception as e:  # noqa: BLE001
             _dbg("open Default desktop failed: %r" % e)
     return _DEFAULT_DESKTOP_HANDLE
@@ -164,10 +164,15 @@ def _require(params, key):
 
 
 def _open_or_get(name: str) -> int:
+    name = next((n for n in _SESSIONS if n.casefold() == name.casefold()), name)
     h = _SESSIONS.get(name)
     if h:
         return h
+    name = next((n for n in win_desktop.enumerate_desktops()
+                 if n.casefold() == name.casefold()), name)
     h = win_desktop.open_desktop(name, DESKTOP_ALL)
+    if not h:
+        raise RuntimeError("desktop does not exist or cannot be opened: " + name)
     _SESSIONS[name] = h
     return h
 
@@ -722,11 +727,25 @@ def handle_desktop_create(params):
     # 大脑 0205ec96b216：探针 62760ae70b9a PASS → withShell 默认 true，
     # vdesk 自带 explorer（壁纸/任务栏/开始菜单；表面可见性受环境限制，可点）
     with_shell = bool(params.get("withShell", True))
-    hdesk = win_desktop.create_desktop(name)
+    if not isinstance(name, str) or not name or name.casefold() in ("default", "winlogon", "disconnect"):
+        raise _BadParams("invalid or reserved desktop name")
+    # CreateDesktopW opens an existing desktop too. Reuse our handle so repeated
+    # creates cannot overwrite and leak the handle keeping that desktop alive.
+    desktops = win_desktop.enumerate_desktops()
+    name = next((n for n in desktops
+                 if n.casefold() == name.casefold()), name)
+    hdesk = _SESSIONS.get(name)
+    if not hdesk:
+        hdesk = win_desktop.create_desktop(name)
+        _SESSIONS[name] = hdesk
     win_desktop.set_thread_desktop(hdesk)
-    _SESSIONS[name] = hdesk
-    info = win_process.create_process_on_desktop(
-        name, exe, args=args, wait_window_ms=5000)
+    try:
+        info = win_process.create_process_on_desktop(
+            name, exe, args=args, wait_window_ms=5000)
+    except Exception:
+        if name not in desktops:
+            handle_desktop_close({"name": name})
+        raise
     shell_pid = None
     shell_ready = False
     shell_err = None
@@ -768,71 +787,72 @@ def handle_desktop_create(params):
 
 def handle_desktop_close(params):
     name = params.get("name") or params.get("desktop")
-    if not name:
-     raise _BadParams("missing required param: name or desktop")
-    # 先停会话心跳，避免向已销毁桌面继续 tick（大脑 0aa2669e6cd7 替换块 2C）
-    cap.stop_session_heartbeat(name)
+    if not isinstance(name, str) or not name:
+        raise _BadParams("missing required param: name or desktop")
+    names = win_desktop.enumerate_desktops()
+    name = next((n for n in names if n.casefold() == name.casefold()), name)
+    if name.casefold() in ("default", "winlogon", "disconnect"):
+        raise _BadParams("cannot close a system desktop")
+    if not name.startswith("dshv-") and name not in _SESSIONS:
+        raise _BadParams("desktop is not managed by this plugin")
+
+    errors = []
+    # Detach the RPC thread before closing HDESK. Default's processes are never
+    # termination targets, including applications with windows on both desktops.
+    h_default = _ensure_default_desktop_handle()
+    if not h_default:
+        raise RuntimeError("cannot open Default desktop for safe cleanup")
+    win_desktop.set_thread_desktop(h_default)
+    excluded = _capture_primary_shell_pids() | win_process.desktop_processes(h_default) | {os.getpid()}
+    heartbeat_threads = cap.stop_session_heartbeat(name) or []
     cap.reset_session_state(name)
-    h = _SESSIONS.pop(name, None)
-    if not h:
-        try:
-            h = win_desktop.open_desktop(name, DESKTOP_ALL)
-        except Exception:
-            h = None
-    killed_shell: list = []
-    vdesk_shell_list: list = []
-    primary_excluded = sorted(_capture_primary_shell_pids())
-    switched_back = False
+    h = _SESSIONS.get(name)
+    if not h and name in names:
+        h = win_desktop.open_desktop(name, DESKTOP_ALL)
+        if not h:
+            raise RuntimeError("cannot open desktop for cleanup: " + name)
+        _SESSIONS[name] = h
+
+    terminated = win_process.terminate_launched(name, excluded)
+    vdesk_shell = set()
     if h:
-        # 修复 A（大脑 bdad6e77a8ce 批准，含三条约束）：
-        # create 的 set_thread_desktop(hdesk) 副作用使 RPC 主线程仍 attach 在
-        # vdesk，此时 GetShellWindow() 返回 vdesk 自己的 Shell_TrayWnd（如
-        # pid 4340），双保险 discard 会把 vdesk explorer 误剔 → 孤儿。
-        # 约束 1：Default 句柄模块级缓存，不每次 open（防句柄泄漏）。
-        # 约束 2：切换失败不阻断 close，只记 warning。
-        # 约束 3：仅切换成功后才执行 GetShellWindow 双剔（姿态确认门）。
-        try:
-            h_default = _ensure_default_desktop_handle()
-            if h_default:
-                win_desktop.set_thread_desktop(h_default)
-                switched_back = True
-        except Exception as e:  # noqa: BLE001
-            _dbg("close %s switch-to-Default failed: %r" % (name, e))
-        # 跨桌面枚举已证可行，不依赖线程姿态
-        vdesk_shell = _shell_pids_on_desktop(h)
-        vdesk_shell_list = sorted(vdesk_shell)
-        vdesk_shell_only = vdesk_shell - _capture_primary_shell_pids()
-        # 约束 3：双保险只在切换回 Default 成功后执行
-        if switched_back:
-            try:
-                sh = _USER32.GetShellWindow()
-                if sh:
-                    pid = ctypes.wintypes.DWORD(0)
-                    _USER32.GetWindowThreadProcessId(sh, _byref(pid))
-                    if pid.value:
-                        vdesk_shell_only.discard(int(pid.value))
-            except Exception:
-                pass
-        try:
-            # 不得改用 desktop_processes，会误杀 explorer
-            pids = win_process.killable_pids(h) | vdesk_shell_only
-            killed_shell = sorted(vdesk_shell_only)
-            _dbg("close %s kill_pids=%s killed_shell=%s" % (
-                name, sorted(pids), killed_shell))
-            if pids:
-                win_process.terminate_pids(pids)
-        except Exception as e:  # noqa: BLE001
-            _dbg("close %s exc=%r %s" % (
-                name, e, traceback.format_exc().splitlines()[-1]))
-        try:
-            win_desktop.close_desktop(h)
-        except Exception:
-            pass
-    return {"closed": True, "name": name,
-            "switchedBackToDefault": switched_back,
-            "killedShellPids": killed_shell,
-            "vdeskShellPidsEnumerated": vdesk_shell_list,
-            "primaryShellPidsExcluded": primary_excluded}
+        vdesk_shell = _shell_pids_on_desktop(h) - excluded
+        pids = (win_process.killable_pids(h) | vdesk_shell) - excluded
+        terminated.update(win_process.terminate_pids(pids))
+    remaining_threads = heartbeat_threads + cap.stop_session_workers(name)
+    # A timed-out launch may finish while its worker is being joined.
+    terminated.update(win_process.terminate_launched(name, excluded))
+    failed_pids = sorted(pid for pid, result in terminated.items() if result is None)
+    if failed_pids:
+        errors.append("processes did not exit: " + str(failed_pids))
+    if remaining_threads:
+        errors.append("desktop threads still running: " + ", ".join(remaining_threads))
+    if h and not remaining_threads:
+        # Python join can return just before Windows finishes detaching the
+        # native thread. Retry ERROR_BUSY without losing the handle.
+        deadline = time.monotonic() + 2.0
+        while True:
+            if win_desktop.close_desktop(h):
+                _SESSIONS.pop(name, None)
+                break
+            error = ctypes.windll.kernel32.GetLastError()
+            if error != 170 or time.monotonic() >= deadline:
+                errors.append("CloseDesktop failed (winerror=%s)" % error)
+                break
+            time.sleep(0.05)
+
+    deadline = time.monotonic() + 2.0
+    while name in win_desktop.enumerate_desktops() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    remaining = name in win_desktop.enumerate_desktops()
+    if remaining:
+        errors.append("desktop still exists; another process or desktop handle is keeping it alive")
+    return {"closed": not remaining and not errors, "name": name,
+            "remaining": remaining, "errors": errors,
+            "switchedBackToDefault": True,
+            "killedShellPids": sorted(pid for pid in vdesk_shell if terminated.get(pid) == 0),
+            "vdeskShellPidsEnumerated": sorted(vdesk_shell),
+            "primaryShellPidsExcluded": sorted(excluded)}
 
 
 def handle_desktop_list(params):
@@ -1342,36 +1362,22 @@ def handle_capture_zoom(params):
 def handle_desktop_sweep(params):
     swept = []
     remaining = []
-    kill_errors = []
-    try:
-        names = list(win_desktop.enumerate_desktops())
-    except Exception as e:
-        raise RuntimeError("enumerate_desktops failed: " + str(e))
-    for n in names:
-        if not isinstance(n, str) or not n.startswith("dshv-"):
+    errors = []
+    for name in win_desktop.enumerate_desktops():
+        if not name.startswith("dshv-"):
             continue
-        # 会话心跳随 sweep 停止（大脑 0aa2669e6cd7 替换块 2D；
-        # 机械适配：保留 OS 级枚举以覆盖孤儿桌面，见验收回传）
-        cap.stop_session_heartbeat(n)
-        cap.reset_session_state(n)
         try:
-            h = win_desktop.open_desktop(n, DESKTOP_ALL)
-            try:
-                # 不得改用 desktop_processes，会误杀 explorer
-                pids = win_process.killable_pids(h)
-                if pids:
-                    win_process.terminate_pids(pids)
-            except Exception as e:
-                # M2 小修（大脑裁决）：terminate_pids 失败不再静默
-                kill_errors.append(f"{n}: {e!r}")
-            win_desktop.close_desktop(h)
-            swept.append(n)
-        except Exception as e:
-            remaining.append(n)
-            kill_errors.append(f"{n}: open/close failed: {e!r}")
-    # 兜底：清掉所有残留会话心跳（替换块 2D）
-    cap.stop_all_session_heartbeats()
-    return {"swept": swept, "remainingCount": len(remaining), "killErrors": kill_errors}
+            result = handle_desktop_close({"name": name})
+            if result["closed"]:
+                swept.append(name)
+            else:
+                remaining.append(name)
+                errors.extend(name + ": " + error for error in result["errors"])
+        except Exception as error:
+            remaining.append(name)
+            errors.append(name + ": " + str(error))
+    return {"swept": swept, "remaining": remaining,
+            "remainingCount": len(remaining), "killErrors": errors}
 
 
 def handle_save_file(params):

@@ -196,6 +196,7 @@ from dshv.win32.desktop import set_thread_desktop  # T10 转录补 import
 _PW_WORKERS = {}
 _PW_WORKERS_LOCK = threading.Lock()
 _PW_TIMEOUT_S = 2.5
+_RETIRED_WORKERS = []
 
 class _PwWorker:
     """专用 daemon 线程串行执行 capture_printwindow。
@@ -263,11 +264,19 @@ class _PwWorker:
         with self._lock:
             return self._alive and self._t.is_alive()
 
+    def stop(self):
+        with self._lock:
+            self._alive = False
+            self._in.put(None)
+
 def _get_pw_worker(name, hdesk):
-    key = name if name is not None else "_default"
+    key = name.casefold() if name is not None else "_default"
     with _PW_WORKERS_LOCK:
         w = _PW_WORKERS.get(key)
         if w is None or not w.alive():
+            if w is not None:
+                w.stop()
+                _RETIRED_WORKERS.append(w)
             w = _PwWorker(hdesk, key)
             _PW_WORKERS[key] = w
         return w
@@ -367,12 +376,20 @@ class _InputWorker:
         with self._lock:
             return self._alive and self._t.is_alive()
 
+    def stop(self):
+        with self._lock:
+            self._alive = False
+            self._in.put(None)
+
 
 def _get_input_worker(name, hdesk):
-    key = name if name is not None else "_default"
+    key = name.casefold() if name is not None else "_default"
     with _INPUT_WORKERS_LOCK:
         w = _INPUT_WORKERS.get(key)
         if w is None or not w.alive():
+            if w is not None:
+                w.stop()
+                _RETIRED_WORKERS.append(w)
             try:
                 import sys as _sys
                 _sys.stderr.write("[dshv] input worker %s respawned\n" % key)
@@ -388,6 +405,27 @@ def _input_via_worker(name, hdesk, fn, params, timeout_s=None):
     w = _get_input_worker(name, hdesk)
     return w.submit(fn, params,
                     timeout_s=timeout_s if timeout_s is not None else _INPUT_TIMEOUT_S)
+
+
+def stop_session_workers(name):
+    name = name.casefold()
+    workers = [w for w in _RETIRED_WORKERS if w.name == name]
+    for registry, lock in ((_PW_WORKERS, _PW_WORKERS_LOCK),
+                           (_INPUT_WORKERS, _INPUT_WORKERS_LOCK)):
+        with lock:
+            worker = registry.pop(name, None)
+        if worker is not None:
+            workers.append(worker)
+    for worker in workers:
+        worker.stop()
+    deadline = time.monotonic() + 3.0
+    for worker in workers:
+        worker._t.join(timeout=max(0, deadline - time.monotonic()))
+    # Retain blocked workers so a later close can wait for them again.
+    _RETIRED_WORKERS[:] = [w for w in _RETIRED_WORKERS if w.name != name and w._t.is_alive()]
+    remaining = [w for w in workers if w._t.is_alive()]
+    _RETIRED_WORKERS.extend(remaining)
+    return [w._t.name for w in remaining]
 
 
 # ---------------- 会话级心跳单例（大脑 0aa2669e6cd7 替换块 1A，
@@ -423,25 +461,21 @@ def _owner_main(hdesk, hb, stop_evt, ready_evt, ready):
         destroyed = bool(hb.stop())
     except Exception:
         destroyed = False
-    # 仅当窗口已被销毁时，才尝试解绑回 Default（否则会撞 170）；
-    # 若窗口残留（没拿到锁），不要切桌面，让线程自然退出
-    # （Windows 在线程终止时自动解绑 desktop）
-    if destroyed:
-        try:
-            hdef = win_desktop.open_desktop("Default")
-            if hdef:
-                win_desktop.set_thread_desktop(hdef)
-        except Exception:
-            pass
+    # Windows detaches this thread from the desktop when it exits.
 
 def start_session_heartbeat(name, hdesk):
+    name = name.casefold()
     with _HEARTBEATS_LOCK:
         ent = _HEARTBEATS.get(name)
         if ent is not None and ent["owner"].is_alive():
             hb0 = ent["hb"]
             if getattr(hb0, "hwnd", None) is not None:
                 return hb0
-            # owner 活着但窗口没了（异常销毁）：清账重建
+            # Never lose an owner thread that can still hold this desktop.
+            ent["stop_evt"].set()
+            ent["owner"].join(timeout=4.0)
+            if ent["owner"].is_alive():
+                raise RuntimeError("previous heartbeat owner is still stopping")
             _HEARTBEATS.pop(name, None)
         hb = Heartbeat(interval_s=0.3)
         stop_evt = threading.Event()
@@ -454,24 +488,24 @@ def start_session_heartbeat(name, hdesk):
         owner.start()
         # 等 owner 完成 SetThreadDesktop + hb.start()，
         # 避免主线程 tick 撞空 hwnd
-        ready_evt.wait(timeout=2.0)
-        if not ready["ok"]:
-            # 启动失败：清账，避免半初始化状态被复用
-            ent = _HEARTBEATS.get(name)
-            if ent is not None and ent["hb"] is hb:
-                _HEARTBEATS.pop(name, None)
+        initialized = ready_evt.wait(timeout=2.0)
+        if not initialized or not ready["ok"]:
+            # Preserve the entry so close can join a partially initialized owner.
+            stop_evt.set()
             raise RuntimeError(
                 "start_session_heartbeat failed: %s" % ready["err"])
         return hb
 
 def get_session_heartbeat(name):
+    name = name.casefold()
     with _HEARTBEATS_LOCK:
         ent = _HEARTBEATS.get(name)
         return ent["hb"] if ent else None
 
 def stop_session_heartbeat(name):
+    name = name.casefold()
     with _HEARTBEATS_LOCK:
-        ent = _HEARTBEATS.pop(name, None)
+        ent = _HEARTBEATS.get(name)
     if ent is None:
         return
     try:
@@ -479,9 +513,14 @@ def stop_session_heartbeat(name):
     except Exception:
         pass
     try:
-        ent["owner"].join(timeout=3.0)
+        ent["owner"].join(timeout=4.0)
     except Exception:
         pass
+    if ent["owner"].is_alive():
+        return [ent["owner"].name]
+    with _HEARTBEATS_LOCK:
+        _HEARTBEATS.pop(name, None)
+    return []
 
 def stop_all_session_heartbeats():
     with _HEARTBEATS_LOCK:
@@ -497,6 +536,7 @@ _SESSION_STATE = {}  # name -> {"last_ok_ts", "black_streak", "visual_dead"}
 _STATE_LOCK = threading.RLock()
 
 def _get_state(name):
+    name = name.casefold() if name is not None else name
     with _STATE_LOCK:
         st = _SESSION_STATE.get(name)
         if st is None:
@@ -506,10 +546,12 @@ def _get_state(name):
         return st
 
 def reset_session_state(name):
+    name = name.casefold() if name is not None else name
     with _STATE_LOCK:
         _SESSION_STATE.pop(name, None)
 
 def _is_cold(name):
+    name = name.casefold() if name is not None else name
     # 判据：心跳 owner 存活 + 心跳窗句柄有效 → 热帧。
     # 不再用"距上次抓帧时长"：owner 0.3s tick，窗口一直活，
     # 时长判据会误判成冷帧，白做一次探针 + 主线程 tick + sleep。

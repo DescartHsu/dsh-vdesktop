@@ -22,6 +22,20 @@ from .desktop import DesktopError
 
 user32 = windll.user32
 kernel32 = windll.kernel32
+kernel32.OpenProcess.argtypes = [DWORD, wintypes.BOOL, DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+kernel32.TerminateProcess.restype = wintypes.BOOL
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, DWORD]
+kernel32.WaitForSingleObject.restype = DWORD
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, c_void_p]
+kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+
+# Keep process handles, rather than stale PIDs, until desktop closure. Applications
+# can close their last window while their process still keeps the desktop alive.
+_LAUNCHED_PROCESSES: dict[str, dict[int, int]] = {}
 
 
 def _last_error() -> int:
@@ -81,6 +95,8 @@ def create_process_on_desktop(
     from .defs import DESKTOP_READ_OBJECTS, DESKTOP_ENUMERATE
 
     pid = pi.dwProcessId
+    _LAUNCHED_PROCESSES.setdefault(desktop_name.casefold(), {})[pid] = pi.hProcess
+    kernel32.CloseHandle(pi.hThread)
     hwnd = 0
     title = ""
     rect = None
@@ -99,8 +115,6 @@ def create_process_on_desktop(
     finally:
         if hdesk:
             close_desktop(hdesk)
-    kernel32.CloseHandle(pi.hProcess)
-    kernel32.CloseHandle(pi.hThread)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     return {
         "pid": pid,
@@ -234,8 +248,6 @@ def killable_pids(hdesk) -> set:
             continue
         if info["class"] in _SHELL_CLASSES:
             continue
-        if not info["visible"]:
-            continue
         pid = info["pid"]
         if pid and pid not in excluded:
             out.add(pid)
@@ -275,18 +287,35 @@ def terminate_pids(pids) -> dict:
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     results = {}
     for pid in pids:
-        h = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+        h = kernel32.OpenProcess(PROCESS_TERMINATE | 0x00100000, False, pid)
         if not h:
             results[pid] = None
             continue
-        ok = bool(kernel32.TerminateProcess(h, 0))
-        code = wintypes.DWORD(0)
-        if ok:
-            kernel32.GetExitCodeProcess(h, byref(code))
-            results[pid] = code.value
-        else:
-            results[pid] = None
+        results[pid] = _terminate_and_wait(h)
         kernel32.CloseHandle(h)
+    return results
+
+
+def _terminate_and_wait(handle):
+    if kernel32.WaitForSingleObject(handle, 0) == 0:
+        return 0
+    if kernel32.TerminateProcess(handle, 0) and kernel32.WaitForSingleObject(handle, 3000) == 0:
+        return 0
+    return None
+
+
+def terminate_launched(desktop_name: str, excluded: set) -> dict:
+    processes = _LAUNCHED_PROCESSES.get(desktop_name.casefold(), {})
+    results = {}
+    for pid, handle in list(processes.items()):
+        if pid in excluded:
+            continue
+        results[pid] = _terminate_and_wait(handle)
+        if results[pid] == 0:
+            kernel32.CloseHandle(handle)
+            del processes[pid]
+    if not processes:
+        _LAUNCHED_PROCESSES.pop(desktop_name.casefold(), None)
     return results
 
 

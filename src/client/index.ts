@@ -71,14 +71,14 @@ export function install(loader: {
               zh: {
                 toggle: '虚拟桌面',
                 open: '单击开关虚拟桌面，拖动可移动按钮',
-                close: '关闭',
+                close: '收起面板',
                 refresh: '刷新桌面列表',
                 noDesktop: '（无虚拟桌面，可先用 vdesk_desktop_create 创建）',
               },
               en: {
                 toggle: 'Virtual Desktop',
                 open: 'Click to toggle Virtual Desktop, or drag to move the button',
-                close: 'Close',
+                close: 'Hide panel',
                 refresh: 'Refresh desktop list',
                 noDesktop: '(no virtual desktop; create one via vdesk_desktop_create)',
               },
@@ -106,17 +106,20 @@ export function install(loader: {
                 React.useEffect(() => {
                   if (!open) return;
                   let cancel = false;
-                  void probeFrameServer().then((r) => {
+                  let timer: ReturnType<typeof setTimeout>;
+                  const refresh = async () => {
+                    const r = await probeFrameServer();
                     if (cancel) return;
                     setInfo(r);
-                    if (r && r.desktops.length > 0 && !desktop) {
-                      setDesktop(r.desktops[0]);
-                    }
-                  });
+                    setDesktop((current) => r?.desktops.includes(current) ? current : r?.desktops[0] || '');
+                    timer = setTimeout(() => void refresh(), 3000);
+                  };
+                  void refresh();
                   return () => {
                     cancel = true;
+                    clearTimeout(timer);
                   };
-                }, [open, reprobe]); // eslint-disable-line react-hooks/exhaustive-deps
+                }, [open, reprobe]);
 
                 // 面板挂载/销毁（StrictMode 双重 effect 安全：start/destroy 幂等）
                 React.useEffect(() => {
@@ -130,10 +133,11 @@ export function install(loader: {
                     inputUrl: `${base}/vdesk/input`,
                     scaleMode: 'contain',
                     pollMinMs: 200,
+                    onDesktopClosed: () => setReprobe((value) => value + 1),
                   });
                   panel.start();
                   return () => panel.destroy();
-                }, [open, info, desktop]);
+                }, [open, info?.port, desktop]);
 
                 // 自定义 pointer-drag 缩放（大脑 def7b21d60b0 裁决 H1(a)）：
                 // CSS resize:both 的原生 grip 被 canvas(absolute 100%) 覆盖，

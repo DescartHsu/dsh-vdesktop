@@ -33,7 +33,7 @@ function buildTools(supervisor: SidecarSupervisor) {
     }),
     ({
       name: 'vdesk_desktop_close',
-      description: '关闭指定的虚拟桌面并终止其上的进程。',
+      description: '关闭指定虚拟桌面并终止其进程。用户要求任务结束后关闭时必须调用此工具；关闭应用窗口或收起面板不会释放桌面。只有 closed=true 才表示桌面已消失；否则读取 errors 并告知用户，不能报告关闭成功。',
       parameters: {
         type: 'object',
         properties: {

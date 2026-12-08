@@ -11,6 +11,9 @@ from .defs import DESKTOP_ALL, DESKTOP_ENUMERATE, DESKTOP_READ_OBJECTS, DESKTOPE
 
 user32 = windll.user32
 kernel32 = windll.kernel32
+user32.GetProcessWindowStation.restype = wintypes.HANDLE
+user32.CloseDesktop.argtypes = [wintypes.HANDLE]
+user32.CloseDesktop.restype = wintypes.BOOL
 
 
 class DesktopError(RuntimeError):
@@ -94,7 +97,8 @@ def enumerate_desktops():
 
     # keep the callback alive for the duration of the call
     cb = DESKTOPENUMPROC(_cb)
-    user32.EnumDesktopsW(hsta, cb, 0)
+    if not user32.EnumDesktopsW(hsta, cb, 0):
+        raise DesktopError("EnumDesktopsW failed", _last_error())
     return names
 
 

@@ -18,6 +18,7 @@ export interface VDesktopPanelOptions {
   inputUrl?: string;
   scaleMode?: ScaleMode;
   pollMinMs?: number;
+  onDesktopClosed?: () => void;
 }
 
 export class VDesktopPanel {
@@ -27,6 +28,7 @@ export class VDesktopPanel {
   private inputUrl: string;
   private scaleMode: ScaleMode;
   private pollMinMs: number;
+  private onDesktopClosed?: () => void;
   private running = false;
   private currentBitmap: ImageBitmap | null = null;
   private frameW = 0;
@@ -71,6 +73,7 @@ export class VDesktopPanel {
     this.inputUrl = opts.inputUrl || '/vdesk/input';
     this.scaleMode = opts.scaleMode || 'contain';
     this.pollMinMs = opts.pollMinMs || 200;
+    this.onDesktopClosed = opts.onDesktopClosed;
     this._build();
     this._buildStatusPills();
     this._buildInputBar();
@@ -689,14 +692,25 @@ export class VDesktopPanel {
   }
   
   private async _closeDesktop(): Promise<void> {
+    this._hideStartMenu();
+    if (this.statusInputEl) this.statusInputEl.textContent = '正在关闭虚拟桌面…';
     try {
       const url = this.frameUrl.replace('/vdesk/frame', '/vdesk/close_desktop');
-      await fetch(url, {
+      const response = await fetch(url, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ desktop: this.desktop }),
+        signal: AbortSignal.timeout(25000),
       });
-      this._hideStartMenu();
-    } catch { /* ignore */ }
+      const result = await response.json();
+      if (!response.ok || result.closed !== true) {
+        throw new Error(result.errors?.join('; ') || result.error?.message || result.error || `关闭未完成 (HTTP ${response.status})`);
+      }
+      this.stop();
+      if (this.statusInputEl) this.statusInputEl.textContent = '虚拟桌面已关闭';
+      this.onDesktopClosed?.();
+    } catch (error) {
+      if (this.statusInputEl) this.statusInputEl.textContent = `关闭失败：${(error as Error).message}`;
+    }
   }
   
   private _installStartMenuKeys(): void {
