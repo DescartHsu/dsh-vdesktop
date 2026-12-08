@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { cp, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -18,7 +18,10 @@ for (const linker of ['hoisted', 'isolated']) {
     skip: process.platform !== 'win32' || !pnpm,
     timeout: 180_000,
   }, async () => {
-    const root = await mkdtemp(join(tmpdir(), 'dsh-vdesktop-package-test-'));
+    // Windows runners expose TEMP as RUNNER~1; pnpm compares persisted store
+    // paths with canonical paths on its next install. Use one spelling throughout.
+    const temp = await realpath(tmpdir());
+    const root = await mkdtemp(join(temp, 'dsh-vdesktop-package-test-'));
     const profile = join(root, 'profile');
     let supervisor;
     const run = async (args, cwd = profile) => {
@@ -91,7 +94,7 @@ for (const linker of ['hoisted', 'isolated']) {
       assert.ok(Array.isArray((await supervisor.call('desktop.list', {})).desktops));
     } finally {
       if (supervisor) await supervisor.shutdown();
-      assert.equal(dirname(resolve(root)), resolve(tmpdir()));
+      assert.equal(dirname(resolve(root)), resolve(temp));
       assert.ok(basename(root).startsWith('dsh-vdesktop-package-test-'));
       await rm(root, { recursive: true, force: true, maxRetries: 3 });
     }
