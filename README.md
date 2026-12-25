@@ -2,7 +2,7 @@
 
 **dsh-vdesktop** 是 [DSH（DeepSeek Harness）](https://github.com/) 的一个 cordis 插件：它在你本机上开一个**用户看不见的 Win32 虚拟桌面**（`CreateDesktopW`），把 GUI 应用跑进这个隔离桌面里，然后——
 
-- **给模型**：提供 12 个 `vdesk_*` 工具，让 Agent 对虚拟桌面上的应用截图、点击、打字、读文本、存文件；
+- **给模型**：提供 13 个 `vdesk_*` 工具，让 Agent 对虚拟桌面上的应用截图、点击、打字、读文本、存文件；
 - **给人**：DSH 的 Web GUI 里提供一个 **VDesktopPanel** 面板，实时看到虚拟桌面的画面，并直接用鼠标点击操作（标准窗口的标题栏 ×/最小化/最大化、任务栏按钮都是真的）。
 
 面板截图（本机 Windows 10 1809 LTSC 实测，均为 DSH Web GUI 中的 VDesktopPanel）：
@@ -11,6 +11,14 @@
 | --- | --- |
 | ![](screenshots/vdesktop-panel-1.jpg)<br>面板总览：桌面切换、实时帧（1280×720）、底部「输入到虚拟桌面」直发通道 | ![](screenshots/vdesktop-panel-2.jpg)<br>虚拟桌面里正在运行的浏览器（DeepSeek 官网），右上角橙色为叠加光标 |
 | ![](screenshots/vdesktop-panel-3.jpg)<br>画面细节可放大看清：桌面内浏览器的 DevTools 控制台 | ![](screenshots/vdesktop-panel-4.jpg)<br>点任务栏打开的资源管理器窗口，光标叠加在客户区 |
+
+## 正常退出微信（0.2.8）
+
+在虚拟桌面面板点「开始」，若检测到支持的微信托盘图标，可点「退出微信 · PID …」。即使微信主窗口已隐藏，也可以通过托盘退出。原来的 × 仍然只关闭窗口。
+
+给 AI 的任务说明可以写「请记住本次微信主进程 PID，完成后调用 `vdesk_wechat_exit` 正常退出微信，仅在 `exited=true` 时报告成功」。工具需要 `desktop` 和 `pid`，例如 `{"desktop":"dshv-work","pid":12345}`。不要用关闭整个桌面来代替退出微信，关闭桌面会终止进程。
+
+支持使用 Qt 托盘的 Windows 微信客户端。插件核对虚拟桌面、进程名和托盘窗口，调用右键菜单，优先读取辅助功能文字，必要时使用 Windows 本机 OCR 识别完整的「退出微信」。OCR 需要对应语言包，只读取弹出菜单，不上传图片。仅自动确认明确的客户端退出提示。遇到退出登录、备份中断、菜单不明确、无可用托盘或进程仍在运行时，工具返回 `exited=false` 和所处阶段 `stage`，请检查画面。插件不强杀微信，也不更改登录设置。是否免扫码由微信决定。
 
 ## 放大与操作（0.2.7）
 
@@ -21,7 +29,7 @@
 ## 特性
 
 - **虚拟桌面生命周期**：创建 / 附着 / 列表 / 关闭 / 孤儿清理（`dshv-` 前缀的桌面在 DSH 启动时自动 sweep）。
-- **Agent 工具面（12 个 `vdesk_*` 工具）**：桌面生命周期、整桌截图、区域放大（1x–4x zoom）、鼠标（move/click/double/right/middle/drag/scroll）、键盘（type/press/hotkey，含中文与 emoji）、写文本、读文本、把窗口文本存成文件。
+- **Agent 工具面（13 个 `vdesk_*` 工具）**：桌面生命周期、整桌截图、区域放大（1x–4x zoom）、鼠标（move/click/double/right/middle/drag/scroll）、键盘（type/press/hotkey，含中文与 emoji）、写文本、读文本、把窗口文本存成文件。
 - **帧数据面**：插件内置一个 `frameServer`（HTTP，`127.0.0.1:8790` 到 8799，系统保留或占用时自动尝试 18790、28790、38790），Web 面板通过它低频轮询 PNG 帧；光标位置经响应头（`X-Cursor-X/Y`）随帧下发，由面板叠加绘制。
 - **真实窗口语义的点击**（面板/Agent 共用同一执行面）：
   - 标准 DWM 标题栏的 ×/最小化/最大化 → `WM_NCHITTEST` 判别后直接发 `WM_CLOSE` / `SC_MINIMIZE` / `SC_MAXIMIZE|RESTORE`（对记事本、资源管理器这类标准框直接生效）；
@@ -36,7 +44,7 @@
 │  插件 dsh-vdesktop (lib/index.js)                                                    │
 │  ├─ SidecarSupervisor ──JSON-RPC over stdio──▶ python -m dshv  (sidecar 子进程)     │
 │  ├─ FrameServer (127.0.0.1:8790+) ◀──HTTP 抓帧/输入── DSH Web GUI (VDesktopPanel)   │
-│  └─ 12 个 vdesk_* 工具 + computerUse 注入（供 Agent 使用）                           │
+│  └─ 13 个 vdesk_* 工具 + computerUse 注入（供 Agent 使用）                           │
 └──────────────────────────────────────────────────────────────────────────────────────┘
                                                               │
                                     python dshv (纯 ctypes，无第三方依赖)
@@ -66,16 +74,16 @@
 在已安装 DSH 命令行的 PowerShell 中，将插件加入桌面配置：
 
 ```powershell
-dsh plugin --profile desktop add dsh-vdesktop@0.2.7
+dsh plugin --profile desktop add dsh-vdesktop@0.2.8
 ```
 
-也可以将命令中的 `dsh-vdesktop@0.2.7` 换成 [GitHub 安装包](https://github.com/DescartHsu/dsh-vdesktop/releases/download/v0.2.7/dsh-vdesktop-0.2.7.tgz)的下载地址。
+也可以将命令中的 `dsh-vdesktop@0.2.8` 换成 [GitHub 安装包](https://github.com/DescartHsu/dsh-vdesktop/releases/download/v0.2.8/dsh-vdesktop-0.2.8.tgz)的下载地址。
 
 0.2.6 修复插件后台连接与卸载的竞争：卸载等待子进程及通信管道关闭，启动中的调用在卸载后不会继续写入已关闭的管道；并发调用共用一个后台进程。连接中断时不会自动重放创建桌面、启动程序和输入操作，避免操作已经执行却因响应丢失而重复打开窗口；下一次调用可以重新连接。此版本只修改 `dsh-vdesktop`，不修改 DSH 主程序。
 
 0.2.5 修复 Windows 内更新或重新安装时的 `EPERM ... rename ... dsh-vdesktop_tmp_* -> dsh-vdesktop`：内置 Python 后台改用独立临时代码副本，后台及其启动的应用不再把插件安装目录当工作目录。卸载时会回收代码副本，自定义后台命令和工作目录保持原样。
 
-**首次从 0.2.4 或更早版本升级**：旧进程已经占用目录，新安装包还没运行，无法替旧进程释放锁。请先保存虚拟桌面中的工作、关闭其中的应用，完整退出 DSH，再用上面的命令安装 0.2.7。若仍提示目录占用，重启 Windows 后先不打开 DSH，执行安装命令，再启动 DSH。后续更新不再受内置后台工作目录占用影响。
+**首次从 0.2.4 或更早版本升级**：旧进程已经占用目录，新安装包还没运行，无法替旧进程释放锁。请先保存虚拟桌面中的工作、关闭其中的应用，完整退出 DSH，再用上面的命令安装 0.2.8。若仍提示目录占用，重启 Windows 后先不打开 DSH，执行安装命令，再启动 DSH。后续更新不再受内置后台工作目录占用影响。
 
 从 0.2.1 或 0.2.2 升级时，请先从「应用 → 退出」完整退出 DSH，再运行上面的安装命令。旧版在热卸载时可能继续占用插件目录；0.2.3 修复了这项资源清理。
 
@@ -98,7 +106,7 @@ Test-Path "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-vdesktop\pack
 若返回 `False`，保存工作并完整退出 DSH，再执行强制补装，修复安装中断留下的缺失文件或链接：
 
 ```powershell
-dsh plugin --profile desktop add dsh-vdesktop@0.2.7 --force --registry=https://registry.npmjs.org
+dsh plugin --profile desktop add dsh-vdesktop@0.2.8 --force --registry=https://registry.npmjs.org
 $installExit = $LASTEXITCODE
 $packagePresent = Test-Path "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-vdesktop\package.json"
 Write-Host "安装退出码: $installExit；插件文件存在: $packagePresent"
@@ -125,6 +133,7 @@ Write-Host "安装退出码: $installExit；插件文件存在: $packagePresent"
 | 工具 | 用途 |
 | --- | --- |
 | `vdesk_desktop_create` | 创建虚拟桌面并启动一个 GUI 应用（返回桌面句柄 / PID / 顶层 HWND） |
+| `vdesk_wechat_exit` | 通过托盘正常退出指定微信客户端，等待原进程结束 |
 | `vdesk_desktop_close` | 关闭虚拟桌面并终止其上的进程 |
 | `vdesk_desktop_list` | 列出所有 `dshv-*` 虚拟桌面 |
 | `vdesk_orphan_sweep` | 清理孤儿虚拟桌面 |
@@ -164,7 +173,7 @@ python -m dshv --help        # CLI：--create-desktop / --attach-desktop / --swe
 ```
 ├── src/                  # TS 插件主体（supervisor / frameServer / 工具 / Web 面板）
 │   ├── client/           # VDesktopPanel Web UI
-│   ├── tools/            # 12 个 vdesk_* 工具定义
+│   ├── tools/            # 13 个 vdesk_* 工具定义
 │   └── transport/        # JSON-RPC over stdio
 ├── lib/                  # esbuild 构建产物（link: 安装免构建即用）
 ├── sidecar/

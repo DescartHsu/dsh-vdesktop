@@ -1495,7 +1495,9 @@ def _exec_desktop_processes(hdesk, params):
         except Exception:
             pass
         out.append({"hwnd": int(h), "class": cls, "title": title, "iconic": bool(iconic), "pid": pid})
-    return {"ok": True, "processes": out}
+    from dshv.win32.wechat_exit import tray_pids
+    pids = tray_pids(hdesk) if params["desktop"].casefold().startswith("dshv-") else []
+    return {"ok": True, "processes": out, "wechatPids": pids}
 
 
 def handle_desktop_processes(params):
@@ -1568,6 +1570,24 @@ def _exec_desktop_close_window(hdesk, params):
         return {"ok": False, "error": repr(e)}
 
 
+def handle_wechat_exit(params):
+    from dshv.win32 import wechat_exit
+    name = _require(params, "desktop")
+    pid = _require(params, "pid")
+    if not isinstance(name, str) or not name.casefold().startswith("dshv-") or "\x00" in name:
+        raise _BadParams("expected a dshv- desktop")
+    if type(pid) is not int or not 0 < pid <= 0xffffffff:
+        raise _BadParams("expected the WeChat main process PID")
+    hdesk = _open_or_get(name)
+    args = dict(pid=pid, default=_ensure_default_desktop_handle(), deadline=time.monotonic()+18)
+    try:
+        return cap._input_via_worker(name, hdesk, wechat_exit.run, args, timeout_s=20)
+    except TimeoutError:
+        return dict(ok=False, exited=False, pid=pid, stage="timeout")
+    except Exception as e:
+        return dict(ok=False, exited=False, pid=pid, stage="inspection_failed", error=str(e))
+
+
 def handle_desktop_close_window(params):
     """M9-close：desktop.close_window —— 单窗软关闭（开始菜单 × 按钮）。"""
     desktop_name = _require(params, "desktop")
@@ -1623,6 +1643,7 @@ _HANDLERS["desktop.launch"] = handle_desktop_launch
 _HANDLERS["desktop.processes"] = handle_desktop_processes
 _HANDLERS["desktop.activate"] = handle_desktop_activate
 _HANDLERS["desktop.close_window"] = handle_desktop_close_window
+_HANDLERS["desktop.wechat_exit"] = handle_wechat_exit
 _HANDLERS["debug.probe_surface"] = handle_debug_probe_surface
 _HANDLERS["debug.probe_v2"] = handle_debug_probe_v2
 _HANDLERS["capture.cursor"] = handle_capture_cursor

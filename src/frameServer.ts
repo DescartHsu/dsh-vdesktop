@@ -171,6 +171,9 @@ export class FrameServer {
     if (req.method === 'POST' && url.pathname === '/vdesk/close_window') {
       return this.handleForward(req, cors, res, 'desktop.close_window');
     }
+    if (req.method === 'POST' && url.pathname === '/vdesk/wechat_exit') {
+      return this.handleForward(req, cors, res, 'desktop.wechat_exit');
+    }
     if (req.method === 'POST' && url.pathname === '/vdesk/close_desktop') {
       return this.handleForward(req, cors, res, 'desktop.close');
     }
@@ -336,7 +339,8 @@ export class FrameServer {
         return;
       }
       try {
-        const r = await this.supervisor.call<Record<string, unknown>>(method, params, 20_000);
+        const r = await this.supervisor.call<Record<string, unknown>>(method, params,
+          method === 'desktop.wechat_exit' ? 25_000 : 20_000);
         res.writeHead(200, { ...cors, 'Content-Type': 'application/json' });
         res.end(JSON.stringify(r));
       } catch (e) {

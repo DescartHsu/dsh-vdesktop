@@ -594,10 +594,26 @@ export class VDesktopPanel {
       const url = this.frameUrl.replace('/vdesk/frame', '/vdesk/processes');
       const r = await fetch(url + '?desktop=' + encodeURIComponent(this.desktop) + '&t=' + Date.now(), { cache: 'no-store' });
       if (!r.ok) { listEl.textContent = '（HTTP ' + r.status + '）' ; return; }
-      const j = await r.json() as { processes?: Array<{ hwnd: number; title: string; iconic: boolean; class?: string }> };
+      const j = await r.json() as { wechatPids?: number[]; processes?: Array<{ hwnd: number; title: string; iconic: boolean; class?: string }> };
       const procs = Array.isArray(j.processes) ? j.processes : [];
-      if (procs.length === 0) { listEl.textContent = '（无）' ; return; }
       listEl.innerHTML = '';
+      for (const pid of j.wechatPids ?? []) {
+        const button = document.createElement('button');
+        button.textContent = '退出微信 · PID ' + pid;
+        button.title = '通过托盘退出此微信客户端，保留登录设置';
+        Object.assign(button.style, { display: 'block', width: '100%', padding: '6px', marginBottom: '4px',
+          color: '#baf0d2', background: '#214136', border: '1px solid #38624a', borderRadius: '4px', cursor: 'pointer' });
+        button.onclick = async (ev) => {
+          ev.stopPropagation();
+          if (button.disabled) return;
+          button.disabled = true;
+          button.textContent = '正在确认微信退出…';
+          try { await this._menuAction('wechat_exit', { pid }); }
+          finally { button.disabled = false; button.textContent = '退出微信 · PID ' + pid; }
+        };
+        listEl.appendChild(button);
+      }
+      if (!procs.length && !listEl.childElementCount) { listEl.textContent = '（无）'; return; }
       for (const p of procs) {
         const item = document.createElement('div');
         Object.assign(item.style, { padding: '6px 10px', cursor: 'pointer', borderRadius: '3px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px' });
@@ -637,7 +653,7 @@ export class VDesktopPanel {
     }
   }
   
-  private async _menuAction(action: 'launch' | 'activate' | 'close_window', params: object): Promise<void> {
+  private async _menuAction(action: 'launch' | 'activate' | 'close_window' | 'wechat_exit', params: object): Promise<void> {
     const status = this.statusInputEl;
     if (!status) return;
     ++this.clickSequence;
@@ -646,14 +662,25 @@ export class VDesktopPanel {
       const response = await fetch(this.frameUrl.replace('/vdesk/frame', '/vdesk/' + action), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ desktop: this.desktop, ...params }),
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(action === 'wechat_exit' ? 27000 : 10000),
       });
       const result = await response.json();
+      if (action === 'wechat_exit' && result.exited !== true) {
+        const reasons: Record<string, string> = {
+          confirmation_required: '请核对微信弹窗',
+          still_running: '微信仍在运行',
+          menu_not_opened: '未打开微信托盘菜单',
+          exit_item_not_verified: '未识别到安全的退出选项',
+          tray_missing_or_ambiguous: '无法确定微信托盘图标',
+        };
+        this._hideStartMenu();
+        throw new Error(reasons[result.stage] ?? ('微信退出未确认 · ' + (result.stage || response.status)));
+      }
       if (!response.ok || result.ok === false || result.error || result.posted === false) {
         throw new Error(result.error?.message || result.error || '窗口未接收操作');
       }
       status.style.color = '#9ad9b2';
-      status.textContent = '操作已发送';
+      status.textContent = action === 'wechat_exit' ? '微信已退出' : '操作已发送';
       if (action === 'close_window') {
         window.setTimeout(() => { if (this.running) void this._refreshProcessList(); }, 400);
       } else {

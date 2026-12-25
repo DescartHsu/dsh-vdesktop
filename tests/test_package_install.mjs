@@ -43,7 +43,8 @@ for (const linker of ['hoisted', 'isolated']) {
       assert.equal(manifest.version, expectedVersion);
       assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml');
       for (const file of ['lib/index.js', 'lib/client.js', 'cordis.patch.yml',
-        'sidecar/dshv/__main__.py', 'sidecar/dshv/rpc_stdio.py']) {
+        'sidecar/dshv/__main__.py', 'sidecar/dshv/rpc_stdio.py', 'sidecar/dshv/win32/wechat_exit.py',
+        'sidecar/dshv/win32/menu_ocr.py', 'sidecar/dshv/win32/popup_access.py']) {
         assert.ok((await stat(join(pkg, file))).isFile(), `missing published file: ${file}`);
       }
       const plugin = await import(pathToFileURL(join(pkg, 'lib/index.js')).href + `?check=${Date.now()}`);

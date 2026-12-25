@@ -18,7 +18,7 @@ function buildTools(supervisor: SidecarSupervisor) {
   return [
     ({
       name: 'vdesk_desktop_create',
-      description: '在虚拟桌面会话里创建一个隔离桌面并启动一个 GUI 应用，返回桌面句柄、PID 与顶层窗口 HWND。',
+      description: '在虚拟桌面会话里创建一个隔离桌面并启动一个 GUI 应用，返回桌面句柄、PID 与顶层窗口 HWND。启动微信请保留本次主进程 PID，任务要求退出微信时使用 vdesk_wechat_exit。',
       parameters: {
         type: 'object',
         properties: {
@@ -32,8 +32,22 @@ function buildTools(supervisor: SidecarSupervisor) {
       execute: async (p: any) => supervisor.call('desktop.create', p),
     }),
     ({
+      name: 'vdesk_wechat_exit',
+      description: '正常退出本次虚拟桌面的微信客户端。优先用此工具调出托盘右键菜单、选择退出微信并复查进程。关窗可能只会隐藏微信。仅 exited=true 可报告退出成功；否则报告 stage 并检查弹窗，禁止改用退出登录、强杀或关闭桌面代替。',
+      parameters: {
+        type: 'object',
+        properties: {
+          desktop: { type: 'string', description: '本次任务的 dshv- 虚拟桌面名' },
+          pid: { type: 'integer', minimum: 1, description: '本次启动的 Weixin.exe 或 WeChat.exe 主进程 PID' },
+        },
+        required: ['desktop', 'pid'],
+      },
+      output: OUTPUT_SPEC,
+      execute: async (p: any) => supervisor.call('desktop.wechat_exit', p, 25000),
+    }),
+    ({
       name: 'vdesk_desktop_close',
-      description: '关闭指定虚拟桌面并终止其进程。用户要求任务结束后关闭时必须调用此工具；关闭应用窗口或收起面板不会释放桌面。只有 closed=true 才表示桌面已消失；否则读取 errors 并告知用户，不能报告关闭成功。',
+      description: '关闭指定虚拟桌面并终止其进程。仅在用户要求关闭整个桌面时使用。若还需正常退出微信，先用 vdesk_wechat_exit，未确认微信退出时停止。只有 closed=true 才表示桌面已消失；否则读取 errors 并告知用户。',
       parameters: {
         type: 'object',
         properties: {
