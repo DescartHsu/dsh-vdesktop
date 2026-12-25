@@ -1,40 +1,44 @@
-/**
- * dsh-vdesktop 客户端入口（Cordis client-plugin 协议，同 fixture-live-client）。
- *
- * 窗口模式最小版（大脑 209dcfd7f617 / f63445bf56e9）：
- * shell.overlay 浮动层：右下"虚拟桌面"按钮 → 可拖拽 resize 面板
- * （resize:both 浏览器原生）→ VDesktopPanel 低频 PNG 轮询宿主帧数据面。
- * 数据面端口探测：8790..8799 GET /vdesk/desktops（宿主启动时已 fail-fast 探测）。
- */
 import { VDesktopPanel } from './VDesktopPanel.js';
 import { attachLauncher } from './launcher.js';
 
-const FRAME_PORTS: number[] = Array.from({ length: 10 }, (_, i) => 8790 + i);
+import { FRAME_PORTS } from '../framePorts.js';
 
 interface FrameInfo {
   port: number;
   desktops: string[];
 }
 
-async function probeFrameServer(): Promise<FrameInfo | null> {
-  for (const port of FRAME_PORTS) {
-    const ctrl = new AbortController();
+async function probeFrameServer(preferred?: number): Promise<FrameInfo | null> {
+  const controllers = FRAME_PORTS.map(() => new AbortController());
+  const probe = async (port: number, index: number): Promise<FrameInfo> => {
+    const ctrl = controllers[index];
     const timer = setTimeout(() => ctrl.abort(), 1500);
     try {
       const r = await fetch(`http://127.0.0.1:${port}/vdesk/desktops`, {
         cache: 'no-store',
         signal: ctrl.signal,
       });
-      if (!r.ok) continue;
+      if (!r.ok) throw new Error('Unavailable');
       const j = (await r.json()) as { desktops?: string[] };
-      return { port, desktops: Array.isArray(j.desktops) ? j.desktops : [] };
-    } catch {
-      // 该端口无服务或超时，继续下一个
+      if (!Array.isArray(j.desktops) || !j.desktops.every(d => typeof d === 'string')) {
+        throw new Error('Invalid desktop list');
+      }
+      return { port, desktops: j.desktops };
     } finally {
       clearTimeout(timer);
     }
+  };
+  try {
+    if (preferred !== undefined) {
+      try { return await probe(preferred, FRAME_PORTS.indexOf(preferred)); }
+      catch { /* The plugin may have restarted on a different port. */ }
+    }
+    return await Promise.any(FRAME_PORTS.map(probe));
+  } catch {
+    return null;
+  } finally {
+    controllers.forEach(ctrl => ctrl.abort());
   }
-  return null;
 }
 
 interface PluginCtx {
@@ -42,7 +46,7 @@ interface PluginCtx {
     inject: (name: string, fn: () => unknown) => void;
     register: (
       meta: { name: string; id: string; locale?: string },
-      render: (props: { t: (k: string) => string; subject?: unknown }) => unknown,
+      render: (props: { t: (k: string) => string; useDocumentPortal?: () => unknown }) => unknown,
     ) => void;
   };
   locale: { register: (ns: string, entries: Record<string, Record<string, string>>) => void };
@@ -71,14 +75,14 @@ export function install(loader: {
               zh: {
                 toggle: '虚拟桌面',
                 open: '单击开关虚拟桌面，拖动可移动按钮',
-                close: '收起面板',
+                close: '收起', expand: '最大化', restore: '还原', connecting: '正在连接…', offline: '桌面服务未连接',
                 refresh: '刷新桌面列表',
                 noDesktop: '（无虚拟桌面，可先用 vdesk_desktop_create 创建）',
               },
               en: {
                 toggle: 'Virtual Desktop',
                 open: 'Click to toggle Virtual Desktop, or drag to move the button',
-                close: 'Hide panel',
+                close: 'Hide', expand: 'Maximize', restore: 'Restore', connecting: 'Connecting…', offline: 'Desktop service offline',
                 refresh: 'Refresh desktop list',
                 noDesktop: '(no virtual desktop; create one via vdesk_desktop_create)',
               },
@@ -88,8 +92,23 @@ export function install(loader: {
           ctx.slots.inject('shell.overlay', () =>
             ctx.slots.register(
               { name: 'shell.overlay', id: 'dsh-vdesktop', locale: 'vdesktop' },
-              ({ t }) => {
+              ({ t, useDocumentPortal }) => {
+                const Portal = useDocumentPortal?.();
+                const [expanded, setExpanded] = React.useState(false);
+                const toggleSize = () => setExpanded((value) => !value);
+                React.useEffect(() => {
+                  if (!expanded) return;
+                  const escape = (e: KeyboardEvent) => {
+                    if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setExpanded(false);
+                  };
+                  window.addEventListener('keydown', escape, true);
+                  return () => window.removeEventListener('keydown', escape, true);
+                }, [expanded]);
                 const [open, setOpen] = React.useState(false);
+                const [probed, setProbed] = React.useState(false);
                 const [info, setInfo] = React.useState<FrameInfo | null>(null);
                 const [desktop, setDesktop] = React.useState('');
                 const [reprobe, setReprobe] = React.useState(0);
@@ -104,12 +123,15 @@ export function install(loader: {
                 }, []);
 
                 React.useEffect(() => {
-                  if (!open) return;
+                  if (!open) { setExpanded(false); return; }
                   let cancel = false;
                   let timer: ReturnType<typeof setTimeout>;
+                  let preferred: number | undefined;
                   const refresh = async () => {
-                    const r = await probeFrameServer();
+                    const r = await probeFrameServer(preferred);
+                    preferred = r?.port;
                     if (cancel) return;
+                    setProbed(true);
                     setInfo(r);
                     setDesktop((current) => r?.desktops.includes(current) ? current : r?.desktops[0] || '');
                     timer = setTimeout(() => void refresh(), 3000);
@@ -172,10 +194,10 @@ export function install(loader: {
                     const maxH = Math.max(160, vh - marginBottom - marginTopMin);
                     // 大脑 20b070b78ff7：grip 迁移左上角后 delta 反向——
                     // 拖左/上（clientX 减小）= 面板变大。
-                    const w = Math.max(240, Math.min(sw - (e.clientX - sx), maxW));
-                    const h = Math.max(160, Math.min(sh - (e.clientY - sy), maxH));
-                    panel.style.width = `${w}px`;
-                    panel.style.height = `${h}px`;
+                    const w = Math.max(420, Math.min(sw - (e.clientX - sx), maxW));
+                    const h = Math.max(300, Math.min(sh - (e.clientY - sy), maxH));
+                    panel.style.setProperty('--vd-width', w + 'px');
+                    panel.style.setProperty('--vd-height', h + 'px');
                     // VDesktopPanel 的 ResizeObserver 100ms 防抖后重绘并同步 backing store
                   };
                   const onUp = (e: PointerEvent) => {
@@ -194,14 +216,14 @@ export function install(loader: {
                   };
                 }, [open]);
 
-                return h(
+                const overlay = h(
                   'div',
                   {
                     style: {
                       position: 'fixed',
                       inset: 0,
                       pointerEvents: 'none',
-                      zIndex: 2147483000,
+                      zIndex: Portal ? 65 : 2147483000,
                     },
                   },
                   h(
@@ -236,10 +258,15 @@ export function install(loader: {
                         ref: panelRef as unknown as (el: HTMLElement | null) => void,
                         style: {
                           position: 'fixed',
-                          right: 24,
-                          bottom: 64,
-                          width: 720,
-                          height: 480,
+                          right: expanded ? 0 : 'min(24px, 3vw)',
+                          bottom: expanded ? 0 : 'min(64px, 12vh)',
+                          width: expanded ? '100vw' : 'min(var(--vd-width, 840px), 96vw)',
+                          height: expanded ? 'calc(100dvh - var(--vd-top))' : 'min(var(--vd-height, 560px), calc(100dvh - var(--vd-top) - min(64px, 12vh) - 6px))',
+                          '--vd-top': 'max(0px, var(--dsh-frame-chrome-top, var(--dsh-windows-titlebar-height, 0px)))',
+                          boxSizing: 'border-box',
+                          WebkitAppRegion: 'no-drag',
+                          borderRadius: expanded ? 0 : 10,
+                          boxShadow: '0 12px 48px #0007',
                           overflow: 'hidden',
                           border: '1px solid #444',
                           background: '#111',
@@ -253,9 +280,11 @@ export function install(loader: {
                         {
                           style: {
                             display: 'flex',
-                            gap: 8,
+                            gap: 6,
+                            flexWrap: 'wrap',
+                            userSelect: 'none',
                             alignItems: 'center',
-                            padding: '4px 6px',
+                            padding: '6px 8px 6px 18px',
                             background: '#1b1b1b',
                             borderBottom: '1px solid #333',
                             color: '#ddd',
@@ -268,7 +297,7 @@ export function install(loader: {
                               onChange: (e: { target: { value: string } }) =>
                                 setDesktop(e.target.value),
                               style: {
-                                background: '#222',
+                                maxWidth: '44%', minWidth: 0, background: '#222',
                                 color: '#ddd',
                                 border: '1px solid #444',
                                 borderRadius: 3,
@@ -278,7 +307,7 @@ export function install(loader: {
                               info.desktops.map((d: string) =>
                                 h('option', { key: d, value: d }, d),
                               ))
-                          : h('span', { style: { color: '#888' } }, t('noDesktop')),
+                          : h('span', { style: { color: '#888' } }, t(!probed ? 'connecting' : !info ? 'offline' : 'noDesktop')),
                         h(
                           'button',
                           {
@@ -296,7 +325,15 @@ export function install(loader: {
                           },
                           '⟳',
                         ),
-                        h('span', { style: { flex: 1 } }),
+                        h('span', { style: { flex: 1, alignSelf: 'stretch' }, onDoubleClick: toggleSize }),
+                        h('button', {
+                          type: 'button', onClick: toggleSize, 'aria-pressed': expanded,
+                          title: expanded ? t('restore') + ' (Esc)' : t('expand'),
+                          style: {
+                            background: '#244c75', color: '#fff', border: '1px solid #45739e',
+                            borderRadius: 5, padding: '4px 12px', cursor: 'pointer',
+                          },
+                        }, expanded ? '❐ ' + t('restore') : '⛶ ' + t('expand')),
                         h(
                           'button',
                           {
@@ -334,7 +371,7 @@ export function install(loader: {
                           left: 0,
                           width: 18,
                           height: 18,
-                          cursor: 'nwse-resize',
+                          display: expanded ? 'none' : 'block', touchAction: 'none', cursor: 'nwse-resize',
                           pointerEvents: 'auto',
                           zIndex: 2147483647,
                           background:
@@ -343,6 +380,7 @@ export function install(loader: {
                       }),
                     ),
                 );
+                return Portal ? h(Portal, null, overlay) : overlay;
               },
             ),
           );

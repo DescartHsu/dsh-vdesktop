@@ -326,77 +326,24 @@ def _hit_test_window(hdesk, x, y):
     return None
 
 
-def _edit_child_at(hwnd_top, x, y):
-    """M5b：首个矩形包含 (x,y) 的可见 Edit 子窗（内核态）；无则 None。
-
-    精确 target：标题栏点击 → None（点击落顶层窗，双击最大化等行为仍可用）；
-    文本区点击 → Edit 子窗（notepad 输入落点）。只用 EnumChildWindows/
-    GetClassNameW/IsWindowVisible/GetWindowRect，冻结桌面安全。
-    """
-    out = []
-
-    @ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-    def _cb(hwnd, _lparam):
-        try:
-            buf = ctypes.create_unicode_buffer(64)
-            _USER32.GetClassNameW(hwnd, buf, 64)
-            if buf.value != "Edit":
-                return 1
-            if not _USER32.IsWindowVisible(hwnd):
-                return 1
-            r = RECT()
-            _USER32.GetWindowRect(hwnd, _byref(r))
-            if r.left <= x < r.right and r.top <= y < r.bottom:
-                out.append(int(hwnd))
-                return 0
-        except Exception:
-            pass
-        return 1
-
-    _USER32.EnumChildWindows(int(hwnd_top), _cb, 0)
-    return out[0] if out else None
-
-
-def _child_at(hwnd_top, x, y):
-    """M7 #3（用户裁决）：首个（最深层）矩形包含 (x,y) 的可见子窗。
-
-    经典任务栏（Shell_TrayWnd）的按钮活在子窗里（MSTaskListWClass 按钮区 /
-    Start 按钮子窗），PostMessage 落顶层窗不转发给子窗 → 任务栏点击无反应。
-    对 shell 窗启用子窗命中后，点击发给该子窗（click_chain 内 ScreenToClient
-    折子窗客户区）。只用 EnumChildWindows/IsWindowVisible/GetWindowRect，
-    冻结桌面安全。
-    """
-    best = {"hwnd": None}
-
-    @ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-    def _cb(hwnd, _lparam):
-        try:
-            if not _USER32.IsWindowVisible(hwnd):
-                return 1
-            r = RECT()
-            _USER32.GetWindowRect(hwnd, _byref(r))
-            if r.left <= x < r.right and r.top <= y < r.bottom:
-                deeper = _child_at(int(hwnd), x, y)
-                best["hwnd"] = deeper if deeper else int(hwnd)
-        except Exception:
-            pass
-        return 1
-
-    _USER32.EnumChildWindows(int(hwnd_top), _cb, 0)
-    return best["hwnd"]
+_child_from_point = _USER32.ChildWindowFromPointEx
+_child_from_point.argtypes = [ctypes.wintypes.HWND, ctypes.wintypes.POINT, ctypes.wintypes.UINT]
+_child_from_point.restype = ctypes.wintypes.HWND
 
 
 def _click_target_for(top, x, y):
-    """点击 target 选择：Edit 子窗（文本区）优先；无则对任务栏做子窗命中；
-    其余窗口保持落顶层（chrome 等已验证行为）。"""
-    target = _edit_child_at(top, x, y)
-    if target is None:
-        try:
-            if _class_name(top) == "Shell_TrayWnd":
-                target = _child_at(top, x, y)
-        except Exception:
-            target = None
-    return target
+    """Descend in Z order, converting the screen point into each parent's client space."""
+    current = top
+    for _ in range(32):
+        point = ctypes.wintypes.POINT(x, y)
+        if not _USER32.ScreenToClient(current, _byref(point)):
+            break
+        # CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT
+        child = _child_from_point(current, point, 7)
+        if not child or child == current:
+            break
+        current = child
+    return current if current != top else None
 
 
 # ---------------- M7 #4：任务栏点击 → 窗口管理等价动作 ----------------
@@ -407,127 +354,6 @@ def _click_target_for(top, x, y):
 # 路线暂不可用。故任务栏区域点击直接做等价窗口管理动作（真实按钮的语义）。
 
 _SW_SHOW, _SW_MINIMIZE, _SW_RESTORE = 5, 6, 9
-
-
-_TASKBAR_BTN_LEFT = 48
-_TASKBAR_BTN_WIDTH = 48
-
-# M9: 任务栏按钮序列表（实景 7 按钮：开始|WPS|VSCode|Chrome|Explorer|圆形|Chrome）
-_TASKBAR_BUTTONS = (
-    {"key": "wps",
-     "exe": r"D:\Tools\WPS Office\ksolaunch.exe",
-     "args": "/prometheus /fromksolaunch /from=taskbar",
-     "exe_names": ("ksolaunch.exe", "wps.exe", "wpscloudsvr.exe", "et.exe", "wpp.exe")},
-    {"key": "vscode",
-     "exe": r"D:\Tools\Microsoft VS Code\Code.exe",
-     "args": "", "exe_names": ("code.exe",)},
-    {"key": "chrome",
-     "exe": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-     "args": "", "exe_names": ("chrome.exe",)},
-    {"key": "explorer",
-     "exe": r"C:\Windows\explorer.exe",
-     "args": "", "exe_names": ("explorer.exe",), "classes": ("CabinetWClass",)},
-    {"key": "unknown", "exe": None, "args": "", "exe_names": ()},
-    {"key": "chrome",
-     "exe": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-     "args": "", "exe_names": ("chrome.exe",)},
-)
-
-_EXE_NAME_CACHE: dict = {}
-
-
-def _exe_name_of_pid(pid):
-    """pid → exe 文件名（小写，无路径）。失败返回 ""。带进程内缓存。"""
-    try:
-        pid = int(pid)
-    except Exception:
-        return ""
-    if not pid:
-        return ""
-    if pid in _EXE_NAME_CACHE:
-        return _EXE_NAME_CACHE[pid]
-    name = ""
-    try:
-        _k32 = ctypes.windll.kernel32
-        h = _k32.OpenProcess(0x1000, False, pid)
-        if h:
-            try:
-                buf = ctypes.create_unicode_buffer(1024)
-                size = ctypes.c_ulong(1024)
-                if _k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
-                    name = os.path.basename(buf.value).lower()
-            finally:
-                _k32.CloseHandle(h)
-    except Exception:
-        name = ""
-    _EXE_NAME_CACHE[pid] = name
-    return name
-
-
-def _taskbar_button_index_action(hdesk, x, y, desktop_name):
-    """M9: x 落在任务栏按钮区 → 按 (x-48)//48 换算按钮序号 → 激活/启动对应应用。
-
-    返回 dict 或 None（x 在开始键左侧 / 序号越界 → 调用方回退旧逻辑）。
-    """
-    if x < _TASKBAR_BTN_LEFT:
-        return None
-    idx = int((x - _TASKBAR_BTN_LEFT) // _TASKBAR_BTN_WIDTH)
-    if idx < 0 or idx >= len(_TASKBAR_BUTTONS):
-        return None
-    btn = _TASKBAR_BUTTONS[idx]
-    exe_names = btn.get("exe_names") or ()
-    classes = btn.get("classes") or ()
-    match = []
-    for item in _list_app_windows(hdesk):
-        h, cls, _title, iconic = item[0], item[1], item[2], item[3]
-        pid = 0
-        try:
-            _p = ctypes.c_ulong(0)
-            _USER32.GetWindowThreadProcessId(int(h), _byref(_p))
-            pid = _p.value
-        except Exception:
-            pid = 0
-        exe = _exe_name_of_pid(pid)
-        ok = False
-        if classes and cls in classes:
-            ok = True
-        elif exe_names and exe in exe_names:
-            ok = True
-        if ok:
-            match.append((h, cls, _title, iconic))
-    if match:
-        _ic = [a for a in match if a[3]]
-        pick = _ic[0] if _ic else match[0]
-        try:
-            for a in match:
-                if a[3]:
-                    _USER32.ShowWindow(a[0], _SW_RESTORE)
-            _USER32.ShowWindow(pick[0], _SW_RESTORE)
-            _USER32.SetForegroundWindow(pick[0])
-        except Exception as e:
-            return {"ok": True, "method": "taskbar", "action": "activate_by_index",
-                    "detail": "按钮#%d(%s) 激活失败: %r" % (idx + 1, btn["key"], e)}
-        return {"ok": True, "method": "taskbar", "action": "activate_by_index",
-                "detail": "按钮#%d → %s（匹配 %d 窗）" % (idx + 1, btn["key"], len(match))}
-    if not btn.get("exe"):
-        return {"ok": True, "method": "taskbar", "action": "noop_by_index",
-                "detail": "按钮#%d 无运行中窗且无固定目标" % (idx + 1)}
-    if not desktop_name:
-        return {"ok": True, "method": "taskbar", "action": "launch_by_index",
-                "detail": "按钮#%d 需启动 %s（缺 desktop 名）" % (idx + 1, btn["exe"])}
-    try:
-        win_process.create_process_on_desktop(
-            desktop_name, btn["exe"], args=btn.get("args") or "",
-            wait_window_ms=0)
-        return {"ok": True, "method": "taskbar", "action": "launch_by_index",
-                "detail": "按钮#%d 已启动 %s" % (idx + 1, btn["exe"])}
-    except Exception as e:
-        return {"ok": True, "method": "taskbar", "action": "launch_by_index",
-                "detail": "按钮#%d 启动失败 %s: %r" % (idx + 1, btn["exe"], e)}
-
-
-_TRAY_CHILD_CLASSES = ("Start", "MSTaskListWClass", "TrayNotifyWnd",
-                       "TrayShowDesktopButtonWClass", "TrayClockWClass")
 
 
 def _tray_child_rects(tray):
@@ -591,23 +417,6 @@ def _list_app_windows(hdesk, exclude_pid=None, allow_classes_on_exclude=()):
     return apps
 
 
-def _pinned_taskbar_apps():
-    """HKCU Taskband Buttons（固定项，值=exe 名或完整路径）。"""
-    try:
-        import winreg
-        pinned = []
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                            r"Software\Microsoft\Windows\CurrentVersion"
-                            r"\Explorer\Taskband\Buttons") as k:
-            n = winreg.QueryInfoKey(k)[0]
-            for i in range(n):
-                _name, value, _t = winreg.EnumValue(k, i)
-                pinned.append(str(value))
-        return pinned
-    except Exception:
-        return []
-
-
 def _taskbar_click_action(hdesk, x, y, tray, desktop_name=""):
     """M7 #4（用户裁决）：任务栏区域点击 → 等价窗口管理动作。
 
@@ -654,52 +463,16 @@ def _taskbar_click_action(hdesk, x, y, tray, desktop_name=""):
                         "detail": "已恢复 %d 个应用窗" % len(apps)}
             return {"ok": True, "method": "taskbar", "action": "show_desktop",
                     "detail": "无应用窗可切换"}
-        if _in("MSTaskListWClass") or _in("TrayNotifyWnd"):
-            _idx_act = _taskbar_button_index_action(hdesk, x, y, desktop_name)
-            if _idx_act is not None:
-                return _idx_act
-            apps = _list_app_windows(hdesk, exclude_pid=shell_pid)
-            if apps:
-                if len(apps) == 1:
-                    pick = apps[0]
-                    note = "已激活 %s" % pick[2]
-                else:
-                    # 多应用：无法精确知道点了哪个按钮（COM 不可用，按钮自绘无子 HWND）；
-                    # M8c: 优先还原 iconic（最小化）窗，否则取 Z 序最前
-                    _ic = [a for a in apps if a[3]]
-                    pick = _ic[0] if _ic else next((a for a in apps if not a[3]), apps[0])
-                    note = "已激活 %s（任务栏共 %d 个应用按钮，取最前）" % (
-                        pick[2], len(apps))
-                try:
-                    if pick[3]:
-                        _USER32.ShowWindow(pick[0], _SW_RESTORE)
-                    _USER32.SetForegroundWindow(pick[0])
-                except Exception as e:
-                    return {"ok": True, "method": "taskbar",
-                            "action": "activate",
-                            "detail": "激活失败: %r" % e}
-                return {"ok": True, "method": "taskbar",
-                        "action": "activate", "detail": note}
-            pinned = _pinned_taskbar_apps()
-            if pinned:
-                exe = pinned[0]
-                if desktop_name:
-                    try:
-                        win_process.create_process_on_desktop(
-                            desktop_name, exe, args="", wait_window_ms=2000)
-                        return {"ok": True, "method": "taskbar",
-                                "action": "launch_pinned",
-                                "detail": "已启动固定项 %s" % exe}
-                    except Exception as e:
-                        return {"ok": True, "method": "taskbar",
-                                "action": "launch_pinned",
-                                "detail": "固定项启动失败: %r" % e}
-                return {"ok": True, "method": "taskbar", "action": "pinned",
-                        "detail": "固定项 %s（v1 未自动启动）" % exe}
-            return {"ok": True, "method": "taskbar", "action": "app_button",
-                    "detail": "任务栏无运行中/固定应用"}
+        if _in("MSTaskListWClass"):
+            # Owner-drawn buttons do not expose reliable per-app rectangles.
+            # Never launch a guessed executable based on another PC's pin order.
+            apps = _list_app_windows(hdesk, exclude_pid=shell_pid,
+                                     allow_classes_on_exclude=("CabinetWClass",))
+            if len(apps) == 1:
+                return _exec_desktop_activate(hdesk, {"hwnd": apps[0][0]})
+            return {"ok": True, "method": "taskbar", "action": "choose_window"}
     except Exception as e:
-        return {"ok": True, "method": "taskbar", "action": "error",
+        return {"ok": False, "method": "taskbar", "action": "error",
                 "detail": repr(e)}
     return None
 
@@ -945,19 +718,14 @@ def _exec_click(hdesk, params):
         y = int(float(params.get("y", 0)))
     except Exception:
         return {"ok": False, "error": "x/y must be numeric"}
-    button = params.get("button") or "left"
-    # M5b：坐标命中测试优先（同 _exec_event_click）；未命中回退旧选窗
-    hit = _hit_test_window(hdesk, x, y)
-    if hit:
-        top = hit
-        target = _click_target_for(hit, x, y)
-    else:
-        top, target = _pick_top_and_target_fast(hdesk)
-    tb = _maybe_taskbar_action(hdesk, x, y, top, params)
-    if tb is not None:
-        return tb
-    r = ic.click_chain(x, y, hwnd_top=top, hwnd_target=target, button=button)
-    return {"ok": bool(r.get("landed")), "method": r.get("method")}
+    return _click_screen_point(hdesk, params, x, y)
+
+
+def _click_screen_point(hdesk, params, x, y):
+    vx, vy, width, height = dpi.virtual_screen_rect()
+    return _exec_event_click(hdesk, {**params, "x": x - vx, "y": y - vy,
+                                     "frameWidth": width, "frameHeight": height,
+                                     "srcWidth": width, "srcHeight": height})
 
 
 def handle_input_click(params):
@@ -1141,44 +909,19 @@ def _exec_event_click(hdesk, params):
     sw = float(params.get("srcWidth") or fw)
     sh = float(params.get("srcHeight") or fh)
     button = params.get("button", "left")
-    # 帧坐标 → 源桌面坐标（语义 B：服务端唯一一次乘算）
-    src_x = int(round(x * sw / fw))
-    src_y = int(round(y * sh / fh))
-    # M11a：光标跟随 —— 任何点击（任务栏短路/标题栏拦截/客户区链路）都先把
-    # vdesk 光标与 sidecar 最后已知光标同步到点击点；此前任务栏按钮/标题栏
-    # ×/最小/最大 短路 return，last_cursor 从不更新 → 面板光标停在旧位置。
-    try:
-        _USER32.SetCursorPos(int(src_x), int(src_y))
-        ic._set_last_cursor(src_x, src_y)
-    except Exception:
-        pass
-    # M5b：坐标命中测试优先（点击落在包含该点的窗口上）；未命中回退旧选窗
-    hit = _hit_test_window(hdesk, src_x, src_y)
-    if hit:
-        top_hwnd = hit
-        target_hwnd = _click_target_for(hit, src_x, src_y)
-    else:
-        picked = _pick_top_and_target_fast(hdesk)
-        top_hwnd, target_hwnd = picked[0], picked[1]
-    if not top_hwnd and not target_hwnd:
+    if not (0 <= x < fw and 0 <= y < fh and sw >= 1 and sh >= 1):
+        return {"ok": False, "error": "outside frame"}
+    # PrintWindow composes at (window.left - vx, window.top - vy).
+    vx, vy, _, _ = dpi.virtual_screen_rect()
+    src_x = vx + min(int(sw) - 1, round(x * sw / fw))
+    src_y = vy + min(int(sh) - 1, round(y * sh / fh))
+    ic._set_last_cursor(src_x, src_y)
+    top_hwnd = _hit_test_window(hdesk, src_x, src_y)
+    if not top_hwnd:
         return {"ok": False, "error": "no target window"}
-    # 窗口矩形只做"点落在 target 内?"的判断；折客户区由 click_chain
-    # 的 ScreenToClient 完成（若在此预折再进 click_chain 会被二次折算）
-    used_target = False
-    click_top, click_target = top_hwnd, None
-    if target_hwnd:
-        in_target = False
-        try:
-            r = RECT()
-            _USER32.GetWindowRect(target_hwnd, _byref(r))
-            in_target = (r.left <= src_x < r.right) and (r.top <= src_y < r.bottom)
-        except Exception:
-            in_target = True  # 取不到矩形时按 target 处理
-        if in_target:
-            used_target = True
-            click_target = target_hwnd
+    click_target = _click_target_for(top_hwnd, src_x, src_y)
     # M7 #4：任务栏区域点击 → 等价窗口管理动作（短路消息点击）
-    tb = _maybe_taskbar_action(hdesk, src_x, src_y, top_hwnd, params)
+    tb = _maybe_taskbar_action(hdesk, src_x, src_y, top_hwnd, params) if button == "left" else None
     if tb is not None:
         tb["deskX"], tb["deskY"] = src_x, src_y
         tb["topHwnd"] = int(top_hwnd) if top_hwnd else 0
@@ -1188,7 +931,7 @@ def _exec_event_click(hdesk, params):
     # M10a（大脑 4b4281eb01b8 裁决）：非客户区拦截 —— 点击落在标准框标题栏
     # 按钮（×/最小化/最大化）时直接发窗口管理消息；HTCLIENT/HTCAPTION/拖边/
     # 任务栏区/自绘框不走此分支，零回归。
-    nc = _try_nonclient_action(top_hwnd, src_x, src_y)
+    nc = _try_nonclient_action(top_hwnd, src_x, src_y) if button == "left" else None
     if nc is not None:
         nc["deskX"], nc["deskY"] = src_x, src_y
         nc["topHwnd"] = int(top_hwnd) if top_hwnd else 0
@@ -1197,8 +940,9 @@ def _exec_event_click(hdesk, params):
         return nc
     # 不在 target 内（或无 target）：落 top，click_chain 内部 ScreenToClient(top)
     try:
-        r = ic.click_chain(src_x, src_y, hwnd_top=click_top or top_hwnd,
-                           hwnd_target=click_target, button=button)
+        r = ic.click_chain(src_x, src_y, hwnd_top=top_hwnd,
+                           hwnd_target=click_target, button=button,
+                           double=bool(params.get("double")), order=["postmessage"])
     except Exception as e:
         return {"ok": False, "error": "click_chain: %r" % e}
     return {
@@ -1206,7 +950,7 @@ def _exec_event_click(hdesk, params):
         "method": r.get("method"),
         "deskX": src_x,
         "deskY": src_y,
-        "usedTarget": used_target,
+        "usedTarget": bool(click_target),
         "topHwnd": int(top_hwnd) if top_hwnd else 0,
         "targetHwnd": int(click_target) if click_target else 0,
     }
@@ -1307,6 +1051,9 @@ def _exec_mouse_v2(hdesk, params):
     y2 = int(params.get("y2") or 0)
     steps = int(params.get("steps") or 12)
     delta = int(params.get("delta") or 0)
+    if action in ("click", "right_click", "double_click"):
+        return _click_screen_point(hdesk, {**params, "button": "right" if action == "right_click" else "left",
+                                           "double": action == "double_click"}, x, y)
     # M5b：坐标命中测试优先（drag 以起点命中）；未命中回退旧选窗
     hit = _hit_test_window(hdesk, x, y)
     if hit:
@@ -1314,11 +1061,6 @@ def _exec_mouse_v2(hdesk, params):
         target = _click_target_for(hit, x, y)
     else:
         top, target = _pick_top_and_target_fast(hdesk)
-    if action in ("click", "double_click", "right_click"):
-        # M7 #4：任务栏区域点击 → 等价动作
-        tb = _maybe_taskbar_action(hdesk, x, y, top, params)
-        if tb is not None:
-            return tb
     try:
         r = ic.mouse_chain(action, x, y, hwnd_top=top, hwnd_target=target,
                            x2=x2, y2=y2, steps=steps, delta=delta)
@@ -1703,7 +1445,8 @@ def _exec_cursor_query(hdesk, params):
         lc = ic.last_cursor()
     except Exception:
         lc = {"x": 0, "y": 0, "visible": True}
-    return {"ok": True, "x": int(lc.get("x", 0)), "y": int(lc.get("y", 0)),
+    vx, vy, _, _ = dpi.virtual_screen_rect()
+    return {"ok": True, "x": int(lc.get("x", 0)) - vx, "y": int(lc.get("y", 0)) - vy,
             "visible": bool(lc.get("visible", True))}
 
 
@@ -1820,7 +1563,7 @@ def _exec_desktop_close_window(hdesk, params):
         return {"ok": False, "error": "hwnd required"}
     try:
         ok = bool(_USER32.PostMessageW(int(hwnd), 0x0010, 0, 0))  # WM_CLOSE
-        return {"ok": True, "method": "close_window", "hwnd": int(hwnd), "posted": ok}
+        return {"ok": ok, "method": "close_window", "hwnd": int(hwnd), "posted": ok}
     except Exception as e:
         return {"ok": False, "error": repr(e)}
 
@@ -1911,6 +1654,7 @@ def serve() -> int:
     # 进程启动时主线程仍在主桌面；首次 RPC 后主线程可能 attach 到 vdesk，
     # 届时 EnumWindows 枚举到的将是 vdesk 的窗，基线会污染。
     # 值经 create/close 响应回传（stdout 是 RPC 通道，不另打日志防污染）。
+    dpi.enable_dpi_awareness()
     _capture_primary_shell_pids()
     for line in sys.stdin:
         line = line.strip()

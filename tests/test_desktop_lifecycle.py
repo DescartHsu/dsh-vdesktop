@@ -5,6 +5,7 @@ Run: python -m unittest discover -s tests -v
 import os
 from pathlib import Path
 import sys
+import tempfile
 import threading
 import time
 import unittest
@@ -34,6 +35,42 @@ class DesktopLifecycleTests(unittest.TestCase):
         self.assertNotIn(self.name, desktop.enumerate_desktops())
         self.assertNotIn(self.name, rpc._SESSIONS)
         return result
+
+    def test_scaled_panel_click_toggles_native_child_on_offset_desktop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "control.txt"
+            script = Path(__file__).with_name("native_checkbox.py")
+            process.create_process_on_desktop(
+                self.name, sys.executable, args=f'"{script}" "{state}"')
+            deadline = time.monotonic() + 5
+            while not state.exists() and time.monotonic() < deadline:
+                time.sleep(0.03)
+            self.assertTrue(state.exists())
+            # The captured area starts on a secondary display at (-1280, -200).
+            with patch.object(rpc.dpi, "virtual_screen_rect", return_value=(-1280, -200, 3200, 1280)):
+                result = rpc.handle_input_event(dict(
+                    desktop=self.name, kind="click", x=705, y=165,
+                    frameWidth=1600, frameHeight=640, srcWidth=3200, srcHeight=1280))
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["targetHwnd"], int(state.read_text()), result)
+            deadline = time.monotonic() + 2
+            while not state.with_suffix(".checked").exists() and time.monotonic() < deadline:
+                time.sleep(0.03)
+            self.assertTrue(state.with_suffix(".checked").exists(), result)
+
+    def test_blank_desktop_does_not_redirect_click_to_another_window(self):
+        with patch.object(rpc, "_pick_top_and_target_fast") as fallback:
+            result = rpc.handle_input_event(dict(desktop=self.name, kind="click",
+                x=50, y=50, frameWidth=100, frameHeight=100))
+        self.assertFalse(result["ok"], result)
+        fallback.assert_not_called()
+
+    def test_unknown_taskbar_order_never_launches_a_guessed_program(self):
+        with patch.object(rpc, "_tray_child_rects", return_value={"MSTaskListWClass": (48, 0, 600, 48)}), \
+                patch.object(process, "create_process_on_desktop") as launch:
+            result = rpc._taskbar_click_action(self.h, 60, 20, 0, self.name)
+        self.assertEqual(result["action"], "choose_window")
+        launch.assert_not_called()
 
     def test_workers_and_heartbeat_release_desktop(self):
         worker = cap._get_input_worker(self.name.upper(), self.h)

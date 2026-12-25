@@ -12,15 +12,21 @@
 | ![](screenshots/vdesktop-panel-1.jpg)<br>面板总览：桌面切换、实时帧（1280×720）、底部「输入到虚拟桌面」直发通道 | ![](screenshots/vdesktop-panel-2.jpg)<br>虚拟桌面里正在运行的浏览器（DeepSeek 官网），右上角橙色为叠加光标 |
 | ![](screenshots/vdesktop-panel-3.jpg)<br>画面细节可放大看清：桌面内浏览器的 DevTools 控制台 | ![](screenshots/vdesktop-panel-4.jpg)<br>点任务栏打开的资源管理器窗口，光标叠加在客户区 |
 
+## 放大与操作（0.2.7）
+
+点击「最大化」铺满 DSH 可用区域，点击「还原」或按 Esc 返回小窗。可拖动小窗左上角调整大小。用「+」放大到当前模式的 4 倍，拖动画面查看边缘，点「适应窗口」复位。大窗口和放大模式会按需请求更清晰的画面，长边最多 3840 像素。
+
+单击、右键会发送到画面中的目标窗口或子控件，黑边不会触发点击。「点击已发送」表示 Windows 已接受消息，部分依赖前台输入的应用仍可能忽略它。用工具栏「开始」可直接打开虚拟桌面菜单。
+
 ## 特性
 
 - **虚拟桌面生命周期**：创建 / 附着 / 列表 / 关闭 / 孤儿清理（`dshv-` 前缀的桌面在 DSH 启动时自动 sweep）。
 - **Agent 工具面（12 个 `vdesk_*` 工具）**：桌面生命周期、整桌截图、区域放大（1x–4x zoom）、鼠标（move/click/double/right/middle/drag/scroll）、键盘（type/press/hotkey，含中文与 emoji）、写文本、读文本、把窗口文本存成文件。
-- **帧数据面**：插件内置一个 `frameServer`（HTTP，`127.0.0.1:8790` 起自动探测到 8799），Web 面板通过它低频轮询 PNG 帧；光标位置经响应头（`X-Cursor-X/Y`）随帧下发，由面板叠加绘制。
+- **帧数据面**：插件内置一个 `frameServer`（HTTP，`127.0.0.1:8790` 到 8799，系统保留或占用时自动尝试 18790、28790、38790），Web 面板通过它低频轮询 PNG 帧；光标位置经响应头（`X-Cursor-X/Y`）随帧下发，由面板叠加绘制。
 - **真实窗口语义的点击**（面板/Agent 共用同一执行面）：
   - 标准 DWM 标题栏的 ×/最小化/最大化 → `WM_NCHITTEST` 判别后直接发 `WM_CLOSE` / `SC_MINIMIZE` / `SC_MAXIMIZE|RESTORE`（对记事本、资源管理器这类标准框直接生效）；
   - 自绘标题栏的窗口（VSCode、WPS 等）→ `postmessage` 客户区消息，走应用自己的处理逻辑；
-  - 任务栏按钮点击 → 等价窗口管理动作（激活 / 启动该按钮对应的应用）。
+  - 经典任务栏的应用区只有一个窗口时直接激活，多个窗口时显示选择菜单。
 - **进程监督**：Python sidecar 以子进程方式由插件托管，心跳监测 + 惰性重启 + 空闲回收。
 
 ## 架构
@@ -60,16 +66,16 @@
 在已安装 DSH 命令行的 PowerShell 中，将插件加入桌面配置：
 
 ```powershell
-dsh plugin --profile desktop add dsh-vdesktop@0.2.6
+dsh plugin --profile desktop add dsh-vdesktop@0.2.7
 ```
 
-也可以将命令中的 `dsh-vdesktop@0.2.6` 换成 [GitHub 安装包](https://github.com/DescartHsu/dsh-vdesktop/releases/download/v0.2.6/dsh-vdesktop-0.2.6.tgz)的下载地址。
+也可以将命令中的 `dsh-vdesktop@0.2.7` 换成 [GitHub 安装包](https://github.com/DescartHsu/dsh-vdesktop/releases/download/v0.2.7/dsh-vdesktop-0.2.7.tgz)的下载地址。
 
 0.2.6 修复插件后台连接与卸载的竞争：卸载等待子进程及通信管道关闭，启动中的调用在卸载后不会继续写入已关闭的管道；并发调用共用一个后台进程。连接中断时不会自动重放创建桌面、启动程序和输入操作，避免操作已经执行却因响应丢失而重复打开窗口；下一次调用可以重新连接。此版本只修改 `dsh-vdesktop`，不修改 DSH 主程序。
 
 0.2.5 修复 Windows 内更新或重新安装时的 `EPERM ... rename ... dsh-vdesktop_tmp_* -> dsh-vdesktop`：内置 Python 后台改用独立临时代码副本，后台及其启动的应用不再把插件安装目录当工作目录。卸载时会回收代码副本，自定义后台命令和工作目录保持原样。
 
-**首次从 0.2.4 或更早版本升级**：旧进程已经占用目录，新安装包还没运行，无法替旧进程释放锁。请先保存虚拟桌面中的工作、关闭其中的应用，完整退出 DSH，再用上面的命令安装 0.2.6。若仍提示目录占用，重启 Windows 后先不打开 DSH，执行安装命令，再启动 DSH。后续更新不再受内置后台工作目录占用影响。
+**首次从 0.2.4 或更早版本升级**：旧进程已经占用目录，新安装包还没运行，无法替旧进程释放锁。请先保存虚拟桌面中的工作、关闭其中的应用，完整退出 DSH，再用上面的命令安装 0.2.7。若仍提示目录占用，重启 Windows 后先不打开 DSH，执行安装命令，再启动 DSH。后续更新不再受内置后台工作目录占用影响。
 
 从 0.2.1 或 0.2.2 升级时，请先从「应用 → 退出」完整退出 DSH，再运行上面的安装命令。旧版在热卸载时可能继续占用插件目录；0.2.3 修复了这项资源清理。
 
@@ -92,7 +98,7 @@ Test-Path "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-vdesktop\pack
 若返回 `False`，保存工作并完整退出 DSH，再执行强制补装，修复安装中断留下的缺失文件或链接：
 
 ```powershell
-dsh plugin --profile desktop add dsh-vdesktop@0.2.6 --force --registry=https://registry.npmjs.org
+dsh plugin --profile desktop add dsh-vdesktop@0.2.7 --force --registry=https://registry.npmjs.org
 $installExit = $LASTEXITCODE
 $packagePresent = Test-Path "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-vdesktop\package.json"
 Write-Host "安装退出码: $installExit；插件文件存在: $packagePresent"
@@ -111,7 +117,7 @@ Write-Host "安装退出码: $installExit；插件文件存在: $packagePresent"
 ### 面板（VDesktopPanel）
 
 - 选择 / 创建虚拟桌面，画面以低频轮询方式实时刷新；
-- 画面上的**点击就是真实输入**：点标题栏 ×/最小化/最大化直接生效（标准窗口走 `WM_NCHITTEST` 非客户区拦截，自绘窗口走 `postmessage`）；点任务栏按钮等价于激活 / 启动对应应用；
+- 画面上的**点击就是真实输入**：点标题栏 ×/最小化/最大化直接生效（标准窗口走 `WM_NCHITTEST` 非客户区拦截，自绘窗口走 `postmessage`）；经典任务栏有多个运行中窗口时可从菜单选择；
 - 面板上的光标是叠加层（经 `X-Cursor-X/Y` 响应头跟随），不是烧进帧里的。
 
 ### Agent 工具（`vdesk_*`）
@@ -133,11 +139,11 @@ Write-Host "安装退出码: $installExit；插件文件存在: $packagePresent"
 
 ## 行为细节与已知限制
 
-- **输入降级链**：sidecar 的 vdesk 工作线程里 `SendInput` 恒 `ACCESS_DENIED`（虚拟桌面非前台），因此客户区点击实际走 `postmessage`（客户区坐标）；标准框标题栏按钮由 `WM_NCHITTEST` 判别后直接发窗口管理消息，两条路径都已在验收矩阵覆盖。
+- **点击路由**：虚拟桌面上的客户区点击直接走 `postmessage`（客户区坐标）；标准框标题栏按钮由 `WM_NCHITTEST` 判别后直接发窗口管理消息，两条路径都已在验收矩阵覆盖。
 - **launch 是异步的**：`/vdesk/launch` 立即返回 `pid`（`windowReady` 恒为 `false`），目标窗口稍后才出现，请**按 pid 匹配**顶层窗口。
 - **开始菜单**为最佳努力：任务栏"开始"按钮触发 `taskbar/start` 动作，完整开始菜单操作需要真实输入通道，暂未实现。
 - **光标**由 sidecar 自维护"最后已知位置"并在每帧点击后同步（任务栏 / 标题栏按钮 / 客户区三条路径都会跟随）。
-- **端口**：frameServer 从 8790 起探测，冲突时 +1 直到 8799 上限；CORS 精确白名单默认 `http://127.0.0.1:3080`（DSH Web GUI）。
+- **端口**：frameServer 从 8790 起探测，原端口段不可用时尝试 18790、28790、38790；CORS 精确白名单默认 `http://127.0.0.1:3080`（DSH Web GUI）。
 - **DPI**：在 100% 缩放的 1920×1080 桌面实测（帧 1280×720 ← 源 1920×1080 线性映射）；其他缩放比未系统验证。
 
 ## 开发

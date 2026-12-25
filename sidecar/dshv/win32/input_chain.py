@@ -293,22 +293,19 @@ def click_chain(x, y, hwnd_top=None, hwnd_target=None,
                     lv["note"] = "no target hwnd"
                 else:
                     pt = POINT(x, y)
-                    user32.ScreenToClient(target, byref(pt))
+                    if not user32.ScreenToClient(target, byref(pt)):
+                        raise OSError("ScreenToClient failed")
                     lp = ((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)
-                    fn = (user32.PostMessageW if method == "postmessage"
-                          else user32.SendMessageW)
-                    try:
-                     user32.SetCursorPos(int(x), int(y))
-                     _set_last_cursor(int(x), int(y))
-                    except Exception:
-                     pass
-                    fn(target, WM_MOUSEMOVE, 0, lp)
-                    reps = 2 if double else 1
-                    for _i in range(reps):
-                     fn(target, down, mk, lp)
-                     fn(target, up, 0, lp)
-                     if double and _i + 1 < reps:
-                      time.sleep(0.03)
+                    fn = user32.PostMessageW if method == "postmessage" else user32.SendMessageW
+                    _set_last_cursor(x, y)
+                    messages = [(WM_MOUSEMOVE, 0), (down, mk), (up, 0)]
+                    if double:
+                        messages.extend([(down, mk), (up, 0)])
+                    for message, flags in messages:
+                        result = fn(target, message, flags, lp)
+                        if method == "postmessage" and not result:
+                            raise OSError("PostMessageW failed")
+                        lv["sent"] += 1
             elif method == "hook":
                 lv["note"] = "hook level deferred (see type_chain)"
         except Exception as e:

@@ -1,13 +1,3 @@
-/**
- * VDesktopPanel —— 大脑 209dcfd7f617 原版类（分段 re-emit 后本地合并）。
- *
- * 挂到一个容器元素；内部构建工具栏（缩放模式）+ canvas 舞台。
- * 拉帧循环：fetch 帧（204=会话视觉不可用）→ 绘制（contain/cover/original）。
- * 点击映射：帧坐标 → POST /vdesk/input（语义 B：客户端只发帧坐标 fx/fy +
- * 真实 srcW/srcH，服务端做唯一一次 srcW/frameW 乘算，防双重折减）。
- * resize 由外层容器 CSS resize:both 决定；内部 ResizeObserver 防抖 100ms
- * 只重绘当前帧，不触发新抓帧。
- */
 export type ScaleMode = 'contain' | 'cover' | 'original';
 
 const SCALE_MODES: readonly string[] = ['contain', 'cover', 'original'];
@@ -43,7 +33,13 @@ export class VDesktopPanel {
   private canvas!: HTMLCanvasElement;
   private ctx!: CanvasRenderingContext2D;
   private _ro!: ResizeObserver;
-  private _infoLine!: HTMLDivElement;
+  private zoom = 1;
+  private panX = 0;
+  private panY = 0;
+  private zoomLabel!: HTMLSpanElement;
+  private readonly events = new AbortController();
+  private clickSequence = 0;
+  private dragged = false;
   private inputEl: HTMLInputElement | null = null;
   private lastInputStatusTs: number = 0;
   // b1（大脑 50bee53c19f6 段 A）：双槽状态 + 画面滞后灰点 + 追加模式
@@ -86,14 +82,14 @@ export class VDesktopPanel {
     Object.assign(this.root.style, {
       display: 'flex',
       flexDirection: 'column',
-      minWidth: '320px',
-      minHeight: '240px',
+      minWidth: '0',
+      minHeight: '0',
     });
     const bar = document.createElement('div');
     Object.assign(bar.style, {
       display: 'flex',
       gap: '6px',
-      padding: '4px',
+      padding: '5px 8px', flexWrap: 'wrap', alignItems: 'center',
       borderBottom: '1px solid #333',
       background: '#1b1b1b',
       color: '#ddd',
@@ -117,6 +113,21 @@ export class VDesktopPanel {
     bar.appendChild(mk('适应窗口', 'contain'));
     bar.appendChild(mk('填满', 'cover'));
     bar.appendChild(mk('原始尺寸', 'original'));
+    const action = (label: string, title: string, run: () => void) => {
+      const button = mk(label, '');
+      delete button.dataset.mode;
+      button.type = 'button';
+      button.title = title;
+      button.setAttribute('aria-label', title);
+      button.onclick = run;
+      return button;
+    };
+    this.zoomLabel = document.createElement('span');
+    this.zoomLabel.style.cssText = 'min-width:42px;text-align:center;font-variant-numeric:tabular-nums';
+    this.zoomLabel.textContent = '100%';
+    bar.append(action('−', '缩小画面', () => this._zoomBy(0.8)), this.zoomLabel,
+      action('+', '放大画面', () => this._zoomBy(1.25)),
+      action('开始', '虚拟桌面开始菜单', () => this._toggleStartMenu()));
     // M7：完整桌面开关（壁纸+任务栏；关闭=黑底仅窗口）
     {
       const cb = document.createElement('button');
@@ -143,24 +154,6 @@ export class VDesktopPanel {
     // b1（大脑 50bee53c19f6 #2）：状态区改双槽 pill（滞后点 + 帧槽 + 输入槽），
     // 原单槽 _statusEl 删除（T17）；_buildStatusPills 由构造函数调用
     this.modeBar = bar;
-    // 对账信息行（desktop/端点，便于截图核对）
-    // 大脑 bdad6e77a8ce（V1）：shell 灰字；cda0e9628724：点击语义 + 输入框指引
-    this._infoLine = document.createElement('div');
-    this._infoLine.textContent =
-      `desktop=${this.desktop}  frame=${this.frameUrl}  input=${this.inputUrl}` +
-      `  shell 已启用（受 DWM 限制，表面暂不可像素化呈现；任务栏仍可点击）；` +
-      `点击=逻辑定位（光标暂不渲染）；键盘输入请用底部输入框；` +
-      `画面更新受 DWM 冻结限制，输入生效以状态灯/readback 为准`;
-    Object.assign(this._infoLine.style, {
-      flex: '0 0 auto',
-      padding: '2px 4px',
-      background: '#141414',
-      color: '#666',
-      font: '10px/1.3 ui-monospace, monospace',
-      whiteSpace: 'nowrap',
-      overflow: 'hidden',
-      textOverflow: 'ellipsis',
-    });
     this.container = document.createElement('div');
     Object.assign(this.container.style, {
       flex: '1 1 auto',
@@ -183,8 +176,8 @@ export class VDesktopPanel {
       this.startMenuEl = document.createElement('div');
       this.startMenuEl.id = 'vdesk-start-menu' ;
       Object.assign(this.startMenuEl.style, {
-        display: 'none', position: 'absolute', left: '8px', bottom: '48px',
-        minWidth: '240px', background: '#202020', color: '#eee',
+        display: 'none', position: 'absolute', left: '8px', bottom: '8px',
+        maxHeight: '90%', overflowY: 'auto', minWidth: '200px', background: '#202020', color: '#eee',
         border: '1px solid #444', borderRadius: '6px',
         boxShadow: '0 6px 24px rgba(0,0,0,0.55)',
         padding: '6px', font: '12px/1.4 system-ui', zIndex: '20',
@@ -193,14 +186,21 @@ export class VDesktopPanel {
       this._buildStartMenuContent();
     this.ctx = this.canvas.getContext('2d')!;
     this.root.appendChild(bar);
-    this.root.appendChild(this._infoLine);
+
     this.root.appendChild(this.container);
     this._ro = new ResizeObserver(() => {
       if (this._resizeTimer) clearTimeout(this._resizeTimer as unknown as number);
       this._resizeTimer = setTimeout(() => this._redrawCurrent(), 100);
     });
     this._ro.observe(this.container);
+    this._installPan();
+    this.canvas.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      void this._onClick(e);
+    });
     this.canvas.addEventListener('click', (e) => {
+      if (this.dragged) return;
       e.stopPropagation(); // 面板内点击不穿透到宿主（大脑裁决）
       this._onClick(e);
     });
@@ -208,7 +208,7 @@ export class VDesktopPanel {
   }
 
   private _refreshModeButtons(): void {
-    for (const b of Array.from(this.modeBar.querySelectorAll('button'))) {
+    for (const b of Array.from(this.modeBar.querySelectorAll('button[data-mode]'))) {
       (b as HTMLElement).style.background =
         (b as HTMLElement).dataset.mode === this.scaleMode ? '#4a7' : '#333';
     }
@@ -216,6 +216,9 @@ export class VDesktopPanel {
 
   setScaleMode(mode: ScaleMode): void {
     if (!SCALE_MODES.includes(mode)) return;
+    this.zoom = 1;
+    this.panX = this.panY = 0;
+    this.zoomLabel.textContent = '100%';
     this.scaleMode = mode;
     this._refreshModeButtons();
     this._redrawCurrent();
@@ -224,7 +227,7 @@ export class VDesktopPanel {
   private _buildStatusPills(): void {
     const wrap = document.createElement('div');
     wrap.style.cssText = [
-      'display:flex',
+      'display:flex', 'flex-wrap:wrap', 'max-width:100%', 'overflow-wrap:anywhere',
       'align-items:center',
       'gap:8px',
       'font:12px system-ui,sans-serif',
@@ -248,7 +251,7 @@ export class VDesktopPanel {
 
     const inputEl = document.createElement('span');
     inputEl.textContent = '';
-    inputEl.style.cssText = 'color:#7bbf7b;flex:0 0 auto;min-width:0;';
+    inputEl.style.cssText = 'color:#7bbf7b;min-width:0;';
 
     wrap.appendChild(dot);
     wrap.appendChild(frameEl);
@@ -287,6 +290,7 @@ export class VDesktopPanel {
 
   destroy(): void {
     this.stop();
+    this.events.abort();
     if (this._ro) this._ro.disconnect();
     if (this._resizeTimer) clearTimeout(this._resizeTimer);
     // T20：b1 滞后点定时器随面板销毁
@@ -322,9 +326,12 @@ export class VDesktopPanel {
       const url =
         this.frameUrl +
         '?desktop=' + encodeURIComponent(this.desktop) +
+        '&edge=' + (this.zoom > 1 || this.scaleMode !== 'contain' ? 3840 :
+          Math.ceil(Math.max(this.container.clientWidth, this.container.clientHeight) * window.devicePixelRatio / 320) * 320) +
         '&channel=' + (this.fullDesktop ? 'desktop' : 'printwindow') +
         '&t=' + Date.now();
-      const resp = await fetch(url, { cache: 'no-store' });
+      const resp = await fetch(url, { cache: 'no-store', signal: this.events.signal });
+      if (!this.running) return;
       // 204 先于 resp.ok 判断（大脑原版）
       if (resp.status === 204) {
         this._unavailable = true;
@@ -338,26 +345,16 @@ export class VDesktopPanel {
         this._markUnavailable();
         return;
       }
-      this.frameW = parseInt(resp.headers.get('X-Frame-Width') || '0', 10);
-      this.frameH = parseInt(resp.headers.get('X-Frame-Height') || '0', 10);
-      this.srcW = parseInt(
-        resp.headers.get('X-Source-Width') || String(this.frameW), 10,
-      );
-      this.srcH = parseInt(
-        resp.headers.get('X-Source-Height') || String(this.frameH), 10,
-      );
-      const cxHdr = resp.headers.get('X-Cursor-X');
- const cyHdr = resp.headers.get('X-Cursor-Y');
- const cvHdr = resp.headers.get('X-Cursor-Visible');
- if (cxHdr !== null && cyHdr !== null) {
- this.cursorX = parseInt(cxHdr, 10);
- this.cursorY = parseInt(cyHdr, 10);
- this.cursorVisible = cvHdr === '1';
- } else {
- this.cursorVisible = false;
- }
- const blob = await resp.blob();
-      const bmp = await createImageBitmap(blob);
+      const bmp = await createImageBitmap(await resp.blob());
+      if (!this.running) { bmp.close(); return; }
+      // Swap the decoded frame and its coordinate system together.
+      this.frameW = bmp.width;
+      this.frameH = bmp.height;
+      this.srcW = Number(resp.headers.get('X-Source-Width')) || bmp.width;
+      this.srcH = Number(resp.headers.get('X-Source-Height')) || bmp.height;
+      this.cursorX = Number(resp.headers.get('X-Cursor-X'));
+      this.cursorY = Number(resp.headers.get('X-Cursor-Y'));
+      this.cursorVisible = resp.headers.get('X-Cursor-Visible') === '1';
       if (this.currentBitmap && this.currentBitmap.close) {
         this.currentBitmap.close();
       }
@@ -368,6 +365,8 @@ export class VDesktopPanel {
       this.lastOkFrameTs = Date.now();
       this.draw();
     } catch (e) {
+      if (!this.running) return;
+      this._markUnavailable();
       // 单帧错误不静默（大脑 def7b21d60b0）：显示状态，下轮重试
       if (this.statusFrameEl) this.statusFrameEl.textContent = `帧错误（网络）${e instanceof Error ? e.message.slice(0, 40) : ''}`;
     } finally {
@@ -418,6 +417,9 @@ export class VDesktopPanel {
   }
 
   private _markUnavailable(): void {
+    this._unavailable = true;
+    this.currentBitmap?.close();
+    this.currentBitmap = null;
     const c = this.canvas;
     const ctx = this.ctx;
     this.syncCanvasBackingSize();
@@ -439,21 +441,48 @@ export class VDesktopPanel {
   private _computeScaleOffset(Wc: number, Hc: number): { scale: number; ox: number; oy: number } {
     const Wd = this.frameW || 1;
     const Hd = this.frameH || 1;
-    let scale: number, ox: number, oy: number;
-    if (this.scaleMode === 'original') {
-      scale = 1;
-      ox = (Wc - Wd) / 2;
-      oy = (Hc - Hd) / 2;
-    } else if (this.scaleMode === 'cover') {
-      scale = Math.max(Wc / Wd, Hc / Hd);
-      ox = (Wc - Wd * scale) / 2;
-      oy = (Hc - Hd * scale) / 2;
-    } else {
-      scale = Math.min(Wc / Wd, Hc / Hd);
-      ox = (Wc - Wd * scale) / 2;
-      oy = (Hc - Hd * scale) / 2;
-    }
-    return { scale, ox, oy };
+    const base = this.scaleMode === 'original' ? this.srcW / Wd :
+      (this.scaleMode === 'cover' ? Math.max : Math.min)(Wc / Wd, Hc / Hd);
+    const scale = base * this.zoom;
+    const dx = (Wc - Wd * scale) / 2;
+    const dy = (Hc - Hd * scale) / 2;
+    const limit = (v: number, margin: number) => margin >= 0 ? 0 : Math.max(margin, Math.min(-margin, v));
+    this.panX = limit(this.panX, dx);
+    this.panY = limit(this.panY, dy);
+    this.canvas.style.cursor = dx < -1 || dy < -1 ? 'grab' : 'crosshair';
+    return { scale, ox: dx + this.panX, oy: dy + this.panY };
+  }
+
+  private _zoomBy(factor: number): void {
+    const next = Math.max(1, Math.min(4, this.zoom * factor));
+    this.panX *= next / this.zoom;
+    this.panY *= next / this.zoom;
+    this.zoom = next;
+    this.zoomLabel.textContent = Math.round(next * 100) + '%';
+    this._redrawCurrent();
+  }
+
+  private _installPan(): void {
+    const canvas = this.canvas;
+    canvas.style.touchAction = 'none';
+    canvas.title = '单击操作桌面，放大后可拖动画面';
+    let drag: { id: number; x: number; y: number; left: number; top: number } | undefined;
+    canvas.addEventListener('pointerdown', e => {
+      if (!e.isPrimary || e.button !== 0) return;
+      this.dragged = false;
+      drag = { id: e.pointerId, x: e.clientX, y: e.clientY, left: this.panX, top: this.panY };
+      canvas.setPointerCapture(e.pointerId);
+    });
+    canvas.addEventListener('pointermove', e => {
+      if (drag?.id !== e.pointerId) return;
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      if (!this.dragged && Math.hypot(dx, dy) < 5) return;
+      this.dragged = true;
+      this.panX = drag.left + dx;
+      this.panY = drag.top + dy;
+      this._redrawCurrent();
+    });
+    canvas.addEventListener('lostpointercapture', () => { drag = undefined; });
   }
 
   draw(): void {
@@ -548,9 +577,9 @@ export class VDesktopPanel {
     Object.assign(list.style, { padding: '4px 10px', color: '#aaa', fontSize: '11px' });
     el.appendChild(list);
     el.appendChild(header('常用程序'));
-    el.appendChild(mk('记事本', () => this._launchExe('C:\\Windows\\System32\\notepad.exe')));
-    el.appendChild(mk('资源管理器', () => this._launchExe('C:\\Windows\\explorer.exe')));
-    el.appendChild(mk('命令提示符', () => this._launchExe('C:\\Windows\\System32\\cmd.exe')));
+    el.appendChild(mk('记事本', () => void this._menuAction('launch', { exe: 'C:\\Windows\\System32\\notepad.exe' })));
+    el.appendChild(mk('资源管理器', () => void this._menuAction('launch', { exe: 'C:\\Windows\\explorer.exe' })));
+    el.appendChild(mk('命令提示符', () => void this._menuAction('launch', { exe: 'C:\\Windows\\System32\\cmd.exe' })));
     el.appendChild(header('操作'));
     el.appendChild(mk('关闭此虚拟桌面', () => this._closeDesktop()));
   }
@@ -594,13 +623,13 @@ export class VDesktopPanel {
             (xbtn as HTMLSpanElement & { _busy?: boolean })._busy = false;
             xbtn.style.opacity = '';
           }, 400);
-          void this._closeHwnd(p.hwnd, (p.title || p.class || 'hwnd=' + p.hwnd).slice(0, 24));
+          void this._menuAction('close_window', { hwnd: p.hwnd });
         };
         item.appendChild(label);
         item.appendChild(xbtn);
         item.onmouseenter = () => { item.style.background = '#2f5f9f'; } ;
         item.onmouseleave = () => { item.style.background = '' ; } ;
-        item.onclick = (ev) => { ev.stopPropagation(); this._activateHwnd(p.hwnd); };
+        item.onclick = (ev) => { ev.stopPropagation(); void this._menuAction('activate', { hwnd: p.hwnd }); };
         listEl.appendChild(item);
       }
     } catch (e) {
@@ -608,89 +637,34 @@ export class VDesktopPanel {
     }
   }
   
-  private async _launchExe(exe: string): Promise<void> {
+  private async _menuAction(action: 'launch' | 'activate' | 'close_window', params: object): Promise<void> {
+    const status = this.statusInputEl;
+    if (!status) return;
+    ++this.clickSequence;
+    status.textContent = '处理中…';
     try {
-      const url = this.frameUrl.replace('/vdesk/frame', '/vdesk/launch');
-      await fetch(url, {
+      const response = await fetch(this.frameUrl.replace('/vdesk/frame', '/vdesk/' + action), {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ desktop: this.desktop, exe }),
+        body: JSON.stringify({ desktop: this.desktop, ...params }),
+        signal: AbortSignal.timeout(10000),
       });
-      this._hideStartMenu();
-    } catch { /* ignore */ }
-  }
-  
-  private async _closeHwnd(hwnd: number, label = '窗'): Promise<void> {
-    // m9f-close-feedback: 成功/失败均写 statusInputEl，8s 超时避免端口 hung 时永久挂起
-    const setStatus = (msg: string, ttlMs: number): void => {
-      if (!this.statusInputEl) return;
-      this.statusInputEl.textContent = msg;
-      window.setTimeout(() => {
-        if (this.statusInputEl && this.statusInputEl.textContent === msg) {
-          this.statusInputEl.textContent = '';
-        }
-      }, ttlMs);
-    };
-    // m9g-port-failover: 主端口失败/超时后，顺序试其他存活 frame 端口（P1 端口 hung 兜底）
-    const attempt = (url: string, timeoutMs: number): Promise<{ ok: boolean; timeout: boolean; status?: number }> => {
-      const ac = new AbortController();
-      const timer = window.setTimeout(() => ac.abort(), timeoutMs);
-      return (async () => {
-        try {
-          const r = await fetch(url, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ desktop: this.desktop, hwnd }),
-            signal: ac.signal,
-          });
-          if (!r.ok) return { ok: false, timeout: false, status: r.status };
-          let j: { ok?: boolean; error?: string } = {};
-          try { j = await r.json() as typeof j; } catch { /* ignore */ }
-          return { ok: j.ok !== false, timeout: false, status: r.status };
-        } catch (e) {
-          return { ok: false, timeout: (e as Error) && (e as Error).name === 'AbortError', status: undefined };
-        } finally { window.clearTimeout(timer); }
-      })();
-    };
-    let res = await attempt(this.frameUrl.replace('/vdesk/frame', '/vdesk/close_window'), 8000);
-    let viaPort = 0;
-    if (!res.ok) {
-      try {
-        const cur = new URL(this.frameUrl);
-        let tried = 0;
-        for (let port = 8790; port <= 8799 && tried < 3; port++) {
-          if (String(port) === cur.port) continue;
-          const altBase = `${cur.protocol}//${cur.hostname}:${port}`;
-          const pac = new AbortController();
-          const ptimer = window.setTimeout(() => pac.abort(), 1500);
-          let alive = false;
-          try { const pr = await fetch(`${altBase}/vdesk/desktops`, { cache: 'no-store', signal: pac.signal }); alive = pr.ok; } catch { alive = false; } finally { window.clearTimeout(ptimer); }
-          if (!alive) continue;
-          tried++;
-          const r2 = await attempt(`${altBase}/vdesk/close_window`, 3000);
-          if (r2.ok) { res = r2; viaPort = port; break; }
-        }
-      } catch { /* ignore */ }
+      const result = await response.json();
+      if (!response.ok || result.ok === false || result.error || result.posted === false) {
+        throw new Error(result.error?.message || result.error || '窗口未接收操作');
+      }
+      status.style.color = '#9ad9b2';
+      status.textContent = '操作已发送';
+      if (action === 'close_window') {
+        window.setTimeout(() => { if (this.running) void this._refreshProcessList(); }, 400);
+      } else {
+        this._hideStartMenu();
+      }
+    } catch (error) {
+      status.style.color = '#ff9685';
+      status.textContent = '操作失败 · ' + (error as Error).message.slice(0, 60);
     }
-    if (res.ok) {
-      setStatus(viaPort ? `已关闭 ${label}（备用端口 ${viaPort}）` : `已关闭 ${label}`, 3000);
-    } else if (res.timeout) {
-      setStatus(`关闭失败 超时(8s)${viaPort ? '' : '（备用端口亦失败）'}`, 5000);
-    } else {
-      setStatus(`关闭失败 HTTP ${res.status ?? '?'}（备用端口亦失败）`, 5000);
-    }
-    setTimeout(() => { void this._refreshProcessList(); }, 400);
   }
 
-  private async _activateHwnd(hwnd: number): Promise<void> {
-    try {
-      const url = this.frameUrl.replace('/vdesk/frame', '/vdesk/activate');
-      await fetch(url, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ desktop: this.desktop, hwnd }),
-      });
-      this._hideStartMenu();
-    } catch { /* ignore */ }
-  }
-  
   private async _closeDesktop(): Promise<void> {
     this._hideStartMenu();
     if (this.statusInputEl) this.statusInputEl.textContent = '正在关闭虚拟桌面…';
@@ -718,67 +692,60 @@ export class VDesktopPanel {
       if (e.key === 'Escape' && this.startMenuEl && this.startMenuEl.style.display !== 'none') {
         this._hideStartMenu();
       }
-    });
+    }, { signal: this.events.signal });
   }
   
-  private _onClick(ev: MouseEvent): void {
-    if (!this.currentBitmap) return;
+  private async _onClick(ev: MouseEvent): Promise<void> {
+    if (!this.currentBitmap || !this.running) return;
     const rect = this.canvas.getBoundingClientRect();
-    const cx = ev.clientX - rect.left;
-    const cy = ev.clientY - rect.top;
+    if (!rect.width || !rect.height) return;
     const dpr = window.devicePixelRatio || 1;
-    const { scale, ox, oy } = this._computeScaleOffset(
-      this.canvas.width / dpr,
-      this.canvas.height / dpr,
-    );
-    let fx = (cx - ox) / scale;
-    let fy = (cy - oy) / scale;
-    fx = Math.max(0, Math.min(this.frameW - 1, fx));
-    fy = Math.max(0, Math.min(this.frameH - 1, fy));
-    // M8b: 本地即时更新橙色光标锚点（源桌面坐标），无论走开始命中区/任务栏路由/普通 click 都跟手
-    this.cursorX = Math.round(fx * (this.srcW || this.frameW) / (this.frameW || 1));
-    this.cursorY = Math.round(fy * (this.srcH || this.frameH) / (this.frameH || 1));
+    const w = this.canvas.width / dpr, h = this.canvas.height / dpr;
+    const { scale, ox, oy } = this._computeScaleOffset(w, h);
+    const x = ((ev.clientX - rect.left) * w / rect.width - ox) / scale;
+    const y = ((ev.clientY - rect.top) * h / rect.height - oy) / scale;
+    this._hideStartMenu();
+    if (x < 0 || y < 0 || x >= this.frameW || y >= this.frameH) return;
+    const sequence = ++this.clickSequence;
+    const status = (text: string, failed = false) => {
+      if (!this.statusInputEl || !this.running || sequence !== this.clickSequence) return;
+      this.statusInputEl.textContent = text;
+      this.statusInputEl.style.color = failed ? '#ff9685' : '#9ad9b2';
+    };
+    this.cursorX = x * this.srcW / this.frameW;
+    this.cursorY = y * this.srcH / this.frameH;
     this.cursorVisible = true;
     this._redrawCurrent();
-      // M7#6: 开始按钮命中区 按 src/desk 坐标判定（48/1030 为 1920x1080 Win10 几何）
-      const sxHit = fx * (this.srcW || this.frameW) / (this.frameW || 1);
-      const syHit = fy * (this.srcH || this.frameH) / (this.frameH || 1);
-      if (sxHit < 48 && syHit >= 1030) {
+    status('正在发送点击…');
+    try {
+      const response = await fetch(this.inputUrl, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          desktop: this.desktop, kind: 'click', x, y,
+          frameWidth: this.frameW, frameHeight: this.frameH,
+          srcWidth: this.srcW, srcHeight: this.srcH,
+          button: ev.button === 2 ? 'right' : 'left',
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const result = await response.json();
+      if (!this.running || sequence !== this.clickSequence) return;
+      if (!response.ok || !result.ok || result.action === 'error') {
+        const reason = result.error || result.detail;
+        throw new Error(reason === 'no target window' ? '此处没有可操作的窗口' :
+          reason || (response.ok ? '窗口未接收消息' : 'HTTP ' + response.status));
+      }
+      if (result.action === 'start' || result.action === 'choose_window') {
         this._toggleStartMenu();
+        status(result.action === 'start' ? '' : '请选择要切换的窗口');
         return;
       }
-      if (this.startMenuEl && this.startMenuEl.style.display !== 'none') {
-        this._hideStartMenu();
-      }
-    // 语义 B（大脑 f63445bf56e9 裁决）：只发帧坐标 + 真实源尺寸，
-    // srcW/frameW 乘算只发生在服务端一次
-    const payload: {
-      desktop: string;
-      kind: string;
-      x: number;
-      y: number;
-      frameWidth: number;
-      frameHeight: number;
-      srcWidth: number;
-      srcHeight: number;
-      button?: string;
-    } = {
-      desktop: this.desktop,
-      kind: 'click',
-      x: Math.round(fx),
-      y: Math.round(fy),
-      frameWidth: this.frameW,
-      frameHeight: this.frameH,
-      srcWidth: this.srcW,
-      srcHeight: this.srcH,
-    };
-    const on = ev.button === 2;
-    if (on) payload.button = 'right';
-    fetch(this.inputUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }).catch(() => {});
+      status('点击已发送');
+      void this._fetchOne();
+    } catch (error) {
+      status('点击失败 · ' + ((error as Error).name === 'TimeoutError' ? '等待超时' :
+        (error as Error).message.slice(0, 65)), true);
+    }
   }
 
   private _buildInputBar(): void {

@@ -1,13 +1,14 @@
 /**
  * VDesktopPanel 宿主 HTTP 帧数据面（大脑 f63445bf56e9 裁决）。
  *
- * 独立 node http 服务，127.0.0.1:8790 起 +1 探测到 8799，全占 fail fast。
+ * 仅监听本机回环地址，避开系统预留端口。
  * 端点：
  *   GET  /vdesk/desktops            → desktop.list（面板下拉框 + 端口探测用）
- *   GET  /vdesk/frame?desktop=X     → capture.shot(png,1280) 帧字节；黑帧 204
+ *   GET  /vdesk/frame?desktop=X     → capture.shot(png,1280..3840) 帧字节；黑帧 204
  *   POST /vdesk/input               → input_event（帧坐标点击）
  * CORS：仅精确匹配 webOrigin（不用 *）；OPTIONS 预检 204；所有响应带 CORS 头。
  */
+import { FRAME_PORTS } from './framePorts.js';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,18 +46,21 @@ export class FrameServer {
     const fs = new FrameServer(null as unknown as http.Server, opts.supervisor,
       opts.cfg.webOrigin, frameDir, opts.log);
     let lastErr: unknown = null;
-    for (let port = base; port <= max; port++) {
+    const candidates = base === PORT_BASE_DEFAULT && max === 8799
+      ? FRAME_PORTS
+      : Array.from({ length: max - base + 1 }, (_, i) => base + i);
+    for (const port of candidates) {
       try {
         fs.server = await fs.listenOne(port);
         opts.log(`[dsh-vdesktop] frame server listening on 127.0.0.1:${port}`);
         return fs;
       } catch (e) {
         lastErr = e;
-        if ((e as NodeJS.ErrnoException)?.code !== 'EADDRINUSE') throw e;
+        if (!['EADDRINUSE', 'EACCES'].includes((e as NodeJS.ErrnoException)?.code ?? '')) throw e;
       }
     }
     throw new Error(
-      `frame server: ports ${base}-${max} all in use (${String(lastErr)})`,
+      `frame server: no available port (${String(lastErr)})`,
     );
   }
 
@@ -232,7 +236,8 @@ export class FrameServer {
         desktop,
         out,
         fmt: 'png',
-        maxLongEdge: 1280,
+        maxLongEdge: Math.max(1280, Math.min(3840,
+          Math.round(Number(url.searchParams.get('edge')) || 1280))),
         // M7（用户裁决）：完整 Windows 桌面（壁纸+任务栏）为默认帧；
         // 旧行为可用 ?channel=printwindow 请求
         channel: url.searchParams.get('channel') || 'desktop',
