@@ -26,12 +26,13 @@ class SwitchTests(unittest.TestCase):
         self.addCleanup(self.switch._release)
         self.installed = self.mock(sw, "_installed", return_value=True)
         self.other = self.mock(sw, "_other_client", return_value=False)
-        self.clients = self.mock(sw, "_clients", side_effect=[{22}, set(), {33}])
+        self.clients = self.mock(sw, "_clients", side_effect=[{22}, set(), set(), {33}])
         self.identity = self.mock(sw, "_identity", side_effect=[777, 880, 880, 0])
         self.worker = self.mock(cap, "_input_via_worker", return_value=dict(exited=True))
         self.open = self.mock(desktop, "open_desktop", return_value=9)
         self.mock(desktop, "close_desktop")
-        self.reopen = self.mock(sw, "_reopen", return_value="reopened")
+        self.launch = self.mock(process, "create_process_on_desktop")
+        self.mock(sw, "_running_path", return_value=self.req["exe"])
         self.mock(sw, "_LOCK", new="Local\\dshv-test-" + uuid.uuid4().hex)
 
     def mock(self, obj, key, **options):
@@ -39,24 +40,24 @@ class SwitchTests(unittest.TestCase):
         self.addCleanup(p.stop)
         return p.start()
 
-    def test_round_trip_requires_matching_turn_and_restores_once(self):
+    def test_one_way_requires_matching_turn_never_relaunches(self):
         result = self.switch.start(self.req)
-        self.assertTrue(result["wechatSwitch"]["restorePending"])
+        self.assertTrue(result["wechatSwitch"]["primaryExited"])
         self.assertEqual(self.switch.start(self.req)["stage"], "wechat_switch_busy")
         self.assertIsNone(sw._acquire())
         self.assertEqual(self.switch.finish(dict(self.req, token="bad"))["stage"], "not_owned")
-        self.reopen.assert_not_called()
-        self.assertTrue(self.switch.finish(self.req)["restored"])
+        self.launch.assert_not_called()
+        self.assertTrue(self.switch.finish(self.req)["virtualExited"])
         self.exit.assert_called_once_with(dict(desktop=self.name, pid=33))
-        self.assertFalse(self.switch.finish(self.req)["restored"])
-        self.reopen.assert_called_once_with(os.path.normcase(self.req["exe"]), 99)
+        self.assertFalse(self.switch.finish(self.req)["virtualExited"])
+        self.launch.assert_not_called()
 
     def test_no_primary_no_relaunch(self):
         self.clients.side_effect = [set(), set(), set()]
         self.identity.side_effect = [880, 0]
         self.assertTrue(self.switch.start(self.req)["created"])
         self.assertEqual(self.switch.finish(self.req)["stage"], "finished")
-        self.reopen.assert_not_called()
+        self.launch.assert_not_called()
         self.worker.assert_not_called()
 
     def test_validation_precedes_primary_exit(self):
@@ -74,56 +75,95 @@ class SwitchTests(unittest.TestCase):
         self.other.return_value = True
         self.assertEqual(self.switch.start(self.req)["stage"], "conflict")
         self.other.return_value = False
+        self.mock(sw.wx, "_windows", return_value={})
         self.clients.side_effect = [{22, 23}, {22}]
         self.assertEqual(self.switch.start(self.req)["stage"], "primary_ambiguous")
         self.worker.return_value = dict(stage="primary_busy")
         self.assertEqual(self.switch.start(self.req)["stage"], "primary_busy")
         self.create.assert_not_called()
-        self.reopen.assert_not_called()
+        self.launch.assert_not_called()
 
     def test_cannot_exit_primary_no_launch(self):
         self.worker.return_value = dict(stage="confirmation_required", exited=False)
         self.assertEqual(self.switch.start(self.req)["stage"], "primary_exit_failed")
         self.create.assert_not_called()
-        self.reopen.assert_not_called()
+        self.launch.assert_not_called()
 
-    def test_restore_after_create_failure(self):
+    def test_no_relaunch_after_create_failure(self):
         self.create.side_effect = OSError("failed")
         result = self.switch.start(self.req)
-        self.assertEqual(result["wechatSwitch"]["restoreStage"], "reopened")
-        self.reopen.assert_called_once()
+        self.assertEqual(result["stage"], "switch_failed")
+        self.assertTrue(result["wechatSwitch"]["primaryExited"])
+        self.launch.assert_not_called()
         self.assertIsNone(self.switch.active)
 
     def test_pid_replaced_never_exit_or_reopen(self):
         self.identity.side_effect = [777, 880, 999]
         self.switch.start(self.req)
-        self.assertFalse(self.switch.finish(self.req)["restored"])
-        self.reopen.assert_not_called()
+        self.assertFalse(self.switch.finish(self.req)["virtualExited"])
+        self.launch.assert_not_called()
         self.exit.assert_not_called()
 
     def test_virtual_exit_unconfirmed_no_forced_close(self):
         self.exit.return_value = dict(exited=False, stage="confirmation_required")
         self.switch.start(self.req)
         self.assertEqual(self.switch.finish(self.req)["stage"], "virtual_still_running")
-        self.reopen.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_only_verified_auxiliary_children_may_share_one_tray(self):
+        tree = {22: (1, "weixin.exe"), 23: (22, "weixin.exe")}
+        win = {22: {1: {"class": "tray"}}, 23: {2: {"class": "IME"}}}
+        self.mock(instances, "snapshot", return_value=tree)
+        self.mock(sw.wx, "_windows", side_effect=lambda d, pid: win[pid])
+        self.mock(sw.wx.tray, "find", side_effect=lambda items: [1] if 1 in items else [])
+        self.mock(process.kernel32, "OpenProcess", return_value=10)
+        self.mock(process.kernel32, "CloseHandle")
+        related = self.mock(sw.wx, "_related", return_value=True)
+        self.assertEqual(sw._primary_owner(99, {22, 23}), 22)
+        related.return_value = False
+        self.assertIsNone(sw._primary_owner(99, {22, 23}))
+        related.return_value = True
+        win[23][2]["class"] = "QtWindow"
+        self.assertIsNone(sw._primary_owner(99, {22, 23}))
+        win[23][2]["class"] = "IME"
+        tree[23] = (5, "weixin.exe")
+        self.assertIsNone(sw._primary_owner(99, {22, 23}))
+
+    def test_owner_can_exit_primary_with_virtual_login_already_open(self):
+        self.other.return_value = True
+        self.assertEqual(self.switch.exit_primary({})["stage"], "primary_exited")
+        self.other.assert_not_called()
+        self.assertEqual(self.worker.call_args.args[:3], ("Default", 99, sw._exit_primary))
+        self.assertEqual(self.worker.call_args.args[3]["pid"], 22)
+        self.assertEqual(self.switch.exit_primary({})["stage"], "primary_not_running")
+        self.worker.assert_called_once()
+        self.launch.assert_not_called()
+        self.create.assert_not_called()
+        self.exit.assert_not_called()
+
+    def test_owner_cannot_select_pid_or_use_unverified_client(self):
+        for params in [dict(pid=22), dict(exe=self.req["exe"]), dict(desktop=self.name), None]:
+            self.assertEqual(self.switch.exit_primary(params)["stage"], "invalid_request")
+        self.installed.return_value = False
+        self.assertEqual(self.switch.exit_primary({})["stage"], "invalid_client")
+        self.worker.assert_not_called()
+
+    def test_owner_exit_does_not_race_schedule(self):
+        self.switch.start(self.req)
+        self.assertEqual(self.switch.exit_primary({})["stage"], "wechat_switch_busy")
+        self.worker.assert_called_once()
+
+    def test_owner_reports_replacement_and_releases_lock_on_failure(self):
+        self.clients.side_effect = [{22}, {25}, {22}, set()]
+        self.assertEqual(self.switch.exit_primary({})["stage"], "primary_changed")
+        self.worker.side_effect = TimeoutError()
+        self.assertEqual(self.switch.exit_primary({})["stage"], "primary_exit_failed")
+        self.assertEqual(self.switch.exit_primary({})["stage"], "primary_not_running")
+        self.launch.assert_not_called()
 
 
 @unittest.skipUnless(os.name == "nt", "Windows only")
-class RestoreTests(unittest.TestCase):
-    def test_user_reopened_do_not_duplicate(self):
-        with patch.object(sw, "_clients", return_value={77}), patch.object(sw, "_identity", return_value=4), \
-             patch.object(process, "create_process_on_desktop") as start:
-            self.assertEqual(sw._reopen("test", 99), "already_open")
-            start.assert_not_called()
-
-    def test_reopen_untracked(self):
-        with patch.object(sw, "_clients", side_effect=[set(), {33}]), \
-             patch.object(sw, "_installed", return_value=True), patch.object(sw, "_other_client", return_value=False), \
-             patch.object(sw, "_identity", return_value=4), patch.object(cap, "_input_via_worker"), \
-             patch.object(process, "create_process_on_desktop", return_value={"pid": 33}) as start:
-            self.assertEqual(sw._reopen(r"c:\test\weixin.exe", 99), "reopened")
-            start.assert_called_once_with("Default", r"c:\test\weixin.exe", cwd=r"c:\test", track=False)
-
+class TrayTests(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("PyQt5"), "optional PyQt5 fixture")
     def test_isolated_tray_and_saved_account_button(self):
         rpc._capture_primary_shell_pids()
@@ -141,13 +181,26 @@ class RestoreTests(unittest.TestCase):
                     self.assertTrue(flag.exists())
                     handle = process._LAUNCHED_PROCESSES[name][pid]
                     params = dict(pid=pid, exe=instances._image(handle), started=instances._created(handle),
-                                  primary=h, deadline=time.monotonic() + (10 if mode == "wx" else 2))
-                    with patch.object(sw, "_clients", return_value={pid}), patch.object(sw, "_other_client", return_value=False):
+                                  primary=-1, deadline=time.monotonic() + (10 if mode == "wx" else 2))
+                    with patch.object(sw, "_clients", side_effect=lambda d: {pid} if d == h else set()):
                         if mode == "wx":
-                            result = cap._input_via_worker(name, h, sw._exit_primary, params, timeout_s=12)
-                            self.assertTrue(result.get("exited"), result)
+                            run = cap._input_via_worker
+                            def isolated(desktop_name, handle, fn, args, timeout_s):
+                                self.assertEqual((desktop_name, handle, fn), ("Default", h, sw._exit_primary))
+                                return run(name, h, fn, args, timeout_s=timeout_s)
+                            controller = sw.Switch(Mock(), Mock(), lambda: h, {})
+                            with patch.object(sw, "_installed", return_value=True), \
+                                 patch.object(sw, "_clients", side_effect=lambda d: {pid} & process.desktop_processes(d)), \
+                                 patch.object(cap, "_input_via_worker", side_effect=isolated), \
+                                 patch.object(sw, "_LOCK", "Local\\" + name):
+                                result = controller.exit_primary({})
+                            self.assertEqual(result["stage"], "primary_exited", result)
+                            self.assertTrue(flag.with_suffix(".clicked").exists())
                             self.assertFalse(flag.with_suffix(".logout").exists())
                         else:
+                            blocked = cap._input_via_worker(name, h, sw._enter, dict(params, primary=h))
+                            self.assertEqual(blocked, "check_window")
+                            self.assertFalse(flag.with_suffix(".entered").exists())
                             result = cap._input_via_worker(name, h, sw._enter, params)
                             self.assertEqual(result, "enter_clicked" if mode == "enter" else "check_window")
                             self.assertEqual(flag.with_suffix(".entered").exists(), mode == "enter")

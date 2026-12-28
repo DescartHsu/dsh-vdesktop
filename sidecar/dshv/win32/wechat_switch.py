@@ -1,4 +1,4 @@
-"""Opt-in, scheduled round trip. The main desktop is never a tool target."""
+"""One-way primary exit for owner requests and opt-in schedules. The main desktop is never a tool target."""
 import ctypes as c
 from ctypes import wintypes as wt
 import os
@@ -65,6 +65,37 @@ def _other_client():
     return False
 
 
+def _primary_owner(hdesk, clients):
+    """Ignore only verified child processes with nothing but Windows helper windows."""
+    if len(clients) == 1:
+        return next(iter(clients))
+    windows = {pid: wx._windows(hdesk, pid) for pid in clients}
+    candidates = [pid for pid, items in windows.items() if wx.tray.find(items)]
+    if len(candidates) != 1:
+        return None
+    pid = candidates[0]
+    tree = instances.snapshot()
+    handle = process.kernel32.OpenProcess(0x101000, False, pid)
+    if not handle:
+        return None
+    try:
+        for child in clients - {pid}:
+            if (tree.get(child, (0,))[0] != pid or not windows[child]
+                    or any(w["class"] not in instances._AUXILIARY for w in windows[child].values())):
+                return None
+            other = process.kernel32.OpenProcess(0x101000, False, child)
+            if not other:
+                return None
+            try:
+                if not wx._related(pid, handle, child, other, tree):
+                    return None
+            finally:
+                process.kernel32.CloseHandle(other)
+        return pid
+    finally:
+        process.kernel32.CloseHandle(handle)
+
+
 def _busy(hdesk, pid):
     foreground = process.user32.GetForegroundWindow()
     if foreground and process.window_info_fast(foreground)["pid"] == pid:
@@ -86,11 +117,12 @@ def _exit_primary(hdesk, params):
         return {"stage": "primary_ambiguous"}
     try:
         def guard():
-            return (instances._image(handle) == exe and _clients(hdesk) == {pid}
+            return (instances._image(handle) == exe and _primary_owner(hdesk, _clients(hdesk)) == pid
                     and instances._created(handle) == params["started"] != 0)
         if not guard() or _busy(hdesk, pid):
             return {"stage": "primary_busy"}
-        if len(wx.tray.find(wx._windows(hdesk, pid))) != 1:
+        targets = wx._select(wx._windows(hdesk, pid))
+        if len(targets) != 1 or targets[0][1] == "shell":
             return {"stage": "primary_ambiguous"}
         scope = wx._PrimaryExit(hdesk, pid, handle, guard)
         return wx._attempt(hdesk, scope, pid, {pid: handle}, params["deadline"])
@@ -107,8 +139,8 @@ def _enter(hdesk, params):
     try:
         def valid():
             return (instances._image(handle) == exe and instances._created(handle) == started != 0
-                    and _clients(hdesk) == {pid} and (not _other_client() if hdesk == params["primary"]
-                    else not _clients(params["primary"]))
+                    and hdesk != params["primary"] and _clients(hdesk) == {pid}
+                    and not _clients(params["primary"])
                     and time.monotonic() < params["deadline"])
         while valid():
             windows = [(h, w) for h, w in wx._windows(hdesk, pid).items()
@@ -178,27 +210,38 @@ def _close_login(hdesk, state):
     return False
 
 
-def _reopen(exe, primary):
-    current = _clients(primary)
-    if current:
-        return "already_open" if any(_identity(pid, exe) for pid in current) else "restore_unconfirmed"
-    if _other_client() or not _installed(exe):
-        return "restore_unconfirmed"
-    # Do not register a primary process as a virtual desktop child.
-    child = process.create_process_on_desktop("Default", exe, cwd=os.path.dirname(exe), track=False)
-    until = time.monotonic() + 8
-    while time.monotonic() < until:
-        for pid in _clients(primary):
-            started = _identity(pid, exe)
-            if started and (pid == child["pid"] or instances._descendant(pid, child["pid"], instances.snapshot())):
-                params = dict(pid=pid, exe=exe, started=started, primary=primary, deadline=time.monotonic()+5)
-                try:
-                    cap._input_via_worker("Default", primary, _enter, params, timeout_s=7)
-                except Exception:
-                    pass  # opened is not a claim of login
-                return "reopened" if _identity(pid, exe) == started else "restore_unconfirmed"
-        time.sleep(.2)
-    return "restore_unconfirmed"
+def _running_path(pid):
+    handle = process.kernel32.OpenProcess(0x101000, False, pid)
+    if not handle:
+        return None
+    try:
+        return instances._image(handle)
+    finally:
+        process.kernel32.CloseHandle(handle)
+
+
+def _quit_primary(primary, exe=None):
+    if not primary:
+        return dict(stage="primary_unavailable")
+    clients = _clients(primary)
+    if not clients:
+        return dict(stage="primary_not_running")
+    pid = _primary_owner(primary, clients)
+    if not pid:
+        return dict(stage="primary_ambiguous")
+    if exe is None:
+        exe = _running_path(pid)
+        if not _installed(exe):
+            return dict(stage="invalid_client")
+    started = _identity(pid, exe)
+    if not started:
+        return dict(stage="primary_ambiguous")
+    result = cap._input_via_worker("Default", primary, _exit_primary, dict(
+        pid=pid, exe=exe, started=started, deadline=time.monotonic()+17), timeout_s=19)
+    if result.get("exited"):
+        return dict(stage="primary_exited" if not _clients(primary) else "primary_changed")
+    reason = result["stage"]
+    return dict(stage=reason if reason.startswith("primary_") else "primary_exit_failed", reason=reason)
 
 
 class Switch:
@@ -213,6 +256,20 @@ class Switch:
         active, self.active = self.active, None
         if active:
             process.kernel32.CloseHandle(active["lock"])
+
+    def exit_primary(self, p):
+        # The owner may already have an open virtual login page. Touch only Default.
+        if p != {}:
+            return dict(stage="invalid_request")
+        lock = None if self.active else _acquire()
+        if not lock:
+            return dict(stage="wechat_switch_busy")
+        try:
+            return _quit_primary(self.primary())
+        except Exception:
+            return dict(stage="primary_exit_failed")
+        finally:
+            process.kernel32.CloseHandle(lock)
 
     def start(self, p):
         name, token, exe = p.get("name"), p.get("token"), p.get("exe")
@@ -233,35 +290,24 @@ class Switch:
         if not lock:
             return blocked("wechat_switch_busy")
         exe = os.path.normcase(exe)
-        self.active = state = dict(lock=lock, name=name, token=token, exe=exe, restore=False)
+        self.active = state = dict(lock=lock, name=name, token=token, exe=exe, primaryExited=False)
         keep = False
         try:
             primary = self.primary()
             if (not primary or name.casefold() in {n.casefold() for n in desktop.enumerate_desktops()}
                     or name.casefold() in {n.casefold() for n in self.sessions} or _other_client()):
                 return blocked("conflict")
-            clients = _clients(primary)
-            if clients:
-                if len(clients) != 1:
-                    return blocked("primary_ambiguous")
-                pid = next(iter(clients))
-                started = _identity(pid, exe)
-                if not started:
-                    return blocked("primary_ambiguous")
-                result = cap._input_via_worker("Default", primary, _exit_primary, dict(
-                    pid=pid, exe=exe, started=started, deadline=time.monotonic()+17), timeout_s=19)
-                if not result.get("exited"):
-                    reason = result["stage"]
-                    return blocked(reason if reason.startswith("primary_") else "primary_exit_failed",
-                                   reason=reason)
-                state["restore"] = True
+            outcome = _quit_primary(primary, exe)
+            if outcome["stage"] not in ("primary_exited", "primary_not_running"):
+                return blocked(**outcome)
+            state["primaryExited"] = outcome["stage"] == "primary_exited"
             if _clients(primary) or _other_client():
-                return blocked("conflict", restoreStage=self._restore())
+                return blocked("conflict", primaryExited=state["primaryExited"])
             args = dict(name=name, exe=exe, _scheduled=True, withShell=p.get("withShell", True),
                         waitWindowMs=p.get("waitWindowMs", 5000))
             result = self.create(args)
             if not result.get("created") or not result.get("cleanupToken"):
-                return blocked("conflict", restoreStage=self._restore())
+                return blocked("conflict", primaryExited=state["primaryExited"])
             current = result.get("windowPid") or result["pid"]
             state.update(pid=current, started=_identity(current, exe))
             enter = "check_window"
@@ -277,26 +323,18 @@ class Switch:
                         pass
             keep = True
             result["wechatSwitch"] = dict(active=True, stage="virtual_started", login=enter,
-                                           restorePending=state["restore"])
+                                           primaryExited=state["primaryExited"])
             return result
         except Exception:
-            return blocked("switch_failed", restoreStage=self._restore())
+            return blocked("switch_failed", primaryExited=state["primaryExited"])
         finally:
             if not keep:
                 self._release()
 
-    def _restore(self):
-        if not self.active["restore"]:
-            return "finished"
-        try:
-            return _reopen(self.active["exe"], self.primary())
-        except Exception:
-            return "restore_unconfirmed"
-
     def finish(self, p):
         state = self.active
         if not state or p.get("token") != state["token"] or p.get("name") != state["name"]:
-            return dict(stage="not_owned", restored=False)
+            return dict(stage="not_owned", virtualExited=False)
         try:
             pid, exe = state["pid"], state["exe"]
             hdesk = desktop.open_desktop(state["name"])
@@ -305,7 +343,7 @@ class Switch:
                 if clients:
                     if (clients != {pid} or not state["started"]
                             or _identity(pid, exe) != state["started"]):
-                        return dict(stage="virtual_still_running", restored=False, reason="instance_changed")
+                        return dict(stage="virtual_still_running", virtualExited=False, reason="instance_changed")
                     result = self.exit_client(dict(desktop=state["name"], pid=pid))
                     if result.get("stage") == "tray_missing" and state["name"] in self.sessions:
                         closed = cap._input_via_worker(state["name"], self.sessions[state["name"]],
@@ -313,15 +351,14 @@ class Switch:
                         if closed:
                             result = dict(exited=True)
                     if not result.get("exited"):
-                        return dict(stage="virtual_still_running", restored=False, reason=result["stage"])
+                        return dict(stage="virtual_still_running", virtualExited=False, reason=result["stage"])
             finally:
                 if hdesk:
                     desktop.close_desktop(hdesk)
             if state["started"] and _identity(pid, exe) == state["started"]:
-                return dict(stage="virtual_still_running", restored=False)
-            stage = self._restore()
-            return dict(stage=stage, restored=stage in ("reopened", "already_open"))
+                return dict(stage="virtual_still_running", virtualExited=False)
+            return dict(stage="finished", virtualExited=True)
         except Exception:
-            return dict(stage="restore_unconfirmed", restored=False)
+            return dict(stage="virtual_exit_unconfirmed", virtualExited=False)
         finally:
             self._release()

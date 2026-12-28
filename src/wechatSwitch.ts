@@ -9,6 +9,7 @@ type Lease = { token: string; name: string; ending?: Promise<any> };
 // The setting is local to this Windows user, never supplied by tool arguments.
 export class WechatSwitch {
   private active?: Lease;
+  private exiting?: Promise<void>;
   private stage = 'idle';
   private stopping = false;
   private readonly file: string;
@@ -21,7 +22,7 @@ export class WechatSwitch {
     let enabled = false;
     try { enabled = JSON.parse(readFileSync(this.file, 'utf8')).enabled === true; }
     catch { /* Missing or unreadable settings never opt in. */ }
-    return { enabled, active: !!this.active, stage: this.stage };
+    return { enabled, active: !!this.active || !!this.exiting, stage: this.stage };
   }
 
   set(enabled: boolean) {
@@ -33,8 +34,19 @@ export class WechatSwitch {
     return this.status();
   }
 
+  async exitPrimary() {
+    if (this.status().active || this.stopping) return { ...this.status(), stage: 'wechat_switch_busy' };
+    this.stage = 'exiting_primary';
+    this.exiting = this.supervisor.call<{stage: string}>('wechat.exit_primary', {}, 25000)
+      .then(result => { this.stage = result.stage; })
+      .catch(() => { this.stage = 'primary_exit_failed'; })
+      .finally(() => { this.exiting = undefined; });
+    await this.exiting;
+    return this.status();
+  }
+
   async create(p: any, onStart: (lease: Lease) => void) {
-    if (!this.status().enabled || this.active || this.stopping) {
+    if (!this.status().enabled || this.active || this.exiting || this.stopping) {
       return { name: p.name, stage: 'wechat_switch_busy', created: false, launched: false, windowReady: false };
     }
     const lease = this.active = { token: randomUUID(), name: p.name };
@@ -57,15 +69,15 @@ export class WechatSwitch {
   async finish(lease: Lease) {
     if (lease !== this.active) return;
     return lease.ending ??= (async () => {
-      this.stage = 'restoring';
+      this.stage = 'finishing';
       try {
         const result = await this.supervisor.call<any>('wechat.switch_finish',
           { name: lease.name, token: lease.token }, 60000);
         this.stage = result.stage;
         return result;
       } catch {
-        this.stage = 'restore_unconfirmed';
-        return { stage: this.stage, restored: false };
+        this.stage = 'virtual_exit_unconfirmed';
+        return { stage: this.stage, virtualExited: false };
       } finally {
         if (this.active === lease) this.active = undefined;
       }
@@ -74,6 +86,7 @@ export class WechatSwitch {
 
   async stop() {
     this.stopping = true;
+    await this.exiting;
     if (this.active) await this.finish(this.active);
   }
 }
@@ -94,6 +107,8 @@ export function registerWechatSettings(ctx: any, switching: WechatSwitch) {
           if (raw.length > 256) return { code: 413 };
         }
         const input = JSON.parse(raw);
+        if (!input || Object.keys(input).length !== 1) return { code: 400 };
+        if (input.action === 'exitPrimary') return { code: 200, value: await switching.exitPrimary() };
         if (typeof input?.enabled !== 'boolean') return { code: 400 };
         return { code: 200, value: switching.set(input.enabled) };
       } catch { return { code: 400 }; }

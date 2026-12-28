@@ -70,29 +70,29 @@ export function install(loader: {
 
       function SwitchControl() {
         const [state, setState] = React.useState<{enabled:boolean; active:boolean; stage:string} | null>(null);
-        const [confirming, setConfirming] = React.useState(false);
+        const [confirming, setConfirming] = React.useState<'enable' | 'exit' | null>(null);
         const [busy, setBusy] = React.useState(false);
         const [error, setError] = React.useState('');
         const version = React.useRef(0);
-        const update = async (enabled?: boolean) => {
+        const update = async (enabled?: boolean | 'exit') => {
           const id = ++version.current;
           const save = enabled !== undefined;
           if (save) setBusy(true);
           try {
             const response = await fetch('/api/dsh-vdesktop/wechat-switch', {
-              cache: 'no-store', signal: AbortSignal.timeout(5000),
+              cache: 'no-store', signal: AbortSignal.timeout(enabled === 'exit' ? 30000 : 5000),
               ...(save ? { method: 'POST', headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ enabled }) } : {}),
+                body: JSON.stringify(enabled === 'exit' ? { action: 'exitPrimary' } : { enabled }) } : {}),
             });
             if (!response.ok) throw Error();
             const data = await response.json();
             if (typeof data.enabled !== 'boolean') throw Error();
             if (version.current === id) {
               setState(data); setError('');
-              if (save) setConfirming(false);
+              if (save) setConfirming(null);
             }
           } catch {
-            if (version.current === id) setError(save ? '保存失败，请重试' : '无法读取微信设置');
+            if (version.current === id) setError(enabled === 'exit' ? '退出结果未知，请核对主桌面微信' : save ? '保存失败，请重试' : '无法读取微信设置');
           } finally { if (save) setBusy(false); }
         };
         React.useEffect(() => {
@@ -103,27 +103,35 @@ export function install(loader: {
         }, [busy]);
         const style = { color: '#eef2f7', padding: '4px 9px', border: '1px solid #555',
           borderRadius: 5, cursor: busy ? 'wait' : 'pointer', background: '#30343a', font: 'inherit' };
-        const warning = '仅限独立定时任务。将正常退出主桌面微信，任务结束后尝试重新打开。可能中断通话或传输，仍可能需要扫码。';
+        const warning = '仅独立定时任务新建桌面启动微信前，正常退出主桌面微信。不会退出账号或重开主桌面微信。可能中断通话或传输，仍可能需要扫码。';
+        const exitWarning = '现在退出主桌面微信？可能中断通话或传输。只退出程序，不退出账号，不重开。虚拟桌面的微信将保持原状。';
         const labels: Record<string, string> = { switching: '正在切换', virtual_started: '任务使用中',
-          restoring: '正在恢复', reopened: '主桌面已重新打开', already_open: '主桌面已运行',
-          finished: '任务已结束', primary_busy: '主桌面微信忙，已跳过', primary_ambiguous: '实例不唯一，已跳过',
-          restore_unconfirmed: '请检查主桌面微信', virtual_still_running: '虚拟微信未退出，请核对',
-          primary_exit_failed: '主桌面微信未退出', conflict: '已有其他微信实例', invalid_client: '请核对微信路径' };
+          exiting_primary: '正在退出主桌面微信', primary_exited: '主桌面微信已退出，可刷新虚拟桌面登录页',
+          primary_not_running: '未检测到主桌面微信', primary_changed: '主桌面微信实例已变化，请核对',
+          primary_unavailable: '无法检查主桌面', wechat_switch_busy: '正在处理微信，请稍后再试',
+          finishing: '正在退出虚拟微信', finished: '任务已结束',
+          primary_busy: '请切离微信并关闭额外窗口后重试', primary_ambiguous: '无法确认唯一的微信托盘，请手动退出微信',
+          virtual_exit_unconfirmed: '请核对虚拟微信是否已退出', virtual_still_running: '虚拟微信未退出，请核对',
+          primary_exit_failed: '未确认退出，请在主桌面托盘手动退出微信', conflict: '已有其他微信实例', invalid_client: '请核对微信安装路径' };
         return h(React.Fragment, null,
+          h('button', { type: 'button', style, disabled: busy || !state || state.active || !!confirming,
+            title: exitWarning, onClick: () => setConfirming('exit') }, '退出主桌面微信'),
           h('button', { type: 'button', role: 'switch', 'aria-label': '微信自动切换',
-            'aria-checked': !!state?.enabled, disabled: busy || !state, title: warning,
+            'aria-checked': !!state?.enabled, disabled: busy || !state || !!confirming, title: warning,
             style: { ...style, background: state?.enabled ? '#13533e' : '#30343a' },
-            onClick: () => state?.enabled ? void update(false) : setConfirming(v => !v) },
+            onClick: () => state?.enabled ? void update(false) : setConfirming('enable') },
             '微信自动切换 · ' + (state ? (state.enabled ? '开' : '关') : '…')),
           error && h('span', { role: 'alert', style: { color: '#ffc68b' } }, error),
-          state && state.stage !== 'idle' && h('span', { role: 'status', style: { color: '#bed6f7' } },
+          !error && state && state.stage !== 'idle' && h('span', { role: 'status', style: { color: '#bed6f7' } },
             labels[state.stage] ?? '请检查微信 · ' + state.stage),
-          confirming && !state?.enabled && h('div', { style: { order: 1, flexBasis: '100%', display: 'flex',
+          confirming && h('div', { style: { order: 1, flexBasis: '100%', display: 'flex',
             gap: 8, alignItems: 'center', flexWrap: 'wrap', background: '#212832', padding: 10, borderRadius: 6 } },
-            h('span', { style: { flex: '1 1 240px', lineHeight: 1.6 } }, warning),
-            h('button', { type: 'button', style, disabled: busy, onClick: () => setConfirming(false) }, '取消'),
-            h('button', { type: 'button', style: { ...style, background: '#16533e' }, disabled: busy,
-              onClick: () => void update(true) }, '确认开启')));
+            h('span', { style: { flex: '1 1 240px', lineHeight: 1.6 } }, confirming === 'exit' ? exitWarning : warning),
+            h('button', { type: 'button', style, disabled: busy, onClick: () => setConfirming(null) }, '取消'),
+            h('button', { type: 'button', style: { ...style, background: '#16533e' },
+              disabled: busy || (confirming === 'exit' && state?.active),
+              onClick: () => void update(confirming === 'exit' ? 'exit' : true) },
+              busy ? '处理中…' : confirming === 'exit' ? '确认退出' : '确认开启')));
       }
 
       return {

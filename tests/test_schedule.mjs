@@ -98,15 +98,27 @@ test('owner setting is off by default, persists, and only applies to an isolated
   let route;
   const call = async (method, args) => {
     calls.push([method, args]);
+    if (method === 'wechat.exit_primary') return { stage: 'primary_exited' };
     if (method === 'wechat.switch_start') return { name: args.name, created: true, cleanupToken: 'cleanup',
       wechatSwitch: { active: true, stage: 'virtual_started' } };
-    if (method === 'wechat.switch_finish') return { stage: 'reopened', restored: true };
+    if (method === 'wechat.switch_finish') return { stage: 'finished', virtualExited: true };
     if (method === 'desktop.task_finish') return { closed: true };
     if (method === 'desktop.create') return { name: args.name, created: false };
     if (method === 'desktop.list') return {};
     throw new Error(method);
   };
   const settings = new WechatSwitch({ call }, dir);
+  let release;
+  const pending = new WechatSwitch({ call: () => new Promise(resolve => { release = resolve; }) }, dir);
+  const first = pending.exitPrimary();
+  assert.equal(pending.status().active, true);
+  assert.equal((await pending.exitPrimary()).stage, 'wechat_switch_busy');
+  const stopping = pending.stop();
+  release({ stage: 'primary_not_running' });
+  assert.equal((await first).stage, 'primary_not_running');
+  await stopping;
+  assert.equal(pending.status().active, false);
+  assert.equal((await pending.exitPrimary()).stage, 'wechat_switch_busy');
   const { invoke, emit } = fixture(call, settings);
   const args = { exe: 'C:\\Weixin\\Weixin.exe', name: 'dshv-auto', _scheduled: true };
   const session = {};
@@ -120,6 +132,15 @@ test('owner setting is off by default, persists, and only applies to an isolated
   try {
     assert.equal((await (await request()).json()).enabled, false);
     assert.equal((await request('true')).status, 400);
+    const direct = (extra = {}) => route.fetch(new Request('https://local' + route.path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'exitPrimary', ...extra }),
+    }));
+    for (const extra of [{ pid: 22 }, { enabled: true }, { action: 'bad' }, { desktop: 'Default' }]) {
+      assert.equal((await direct(extra)).status, 400);
+    }
+    assert.deepEqual(await (await direct()).json(), { enabled: false, active: false, stage: 'primary_exited' });
+    assert.deepEqual(calls.splice(0), [['wechat.exit_primary', {}]]);
     start();
     await invoke(session, 'create', args);
     assert.equal(calls.pop()[0], 'desktop.create');
@@ -141,6 +162,7 @@ test('owner setting is off by default, persists, and only applies to an isolated
     assert.equal(result.cleanupToken, undefined);
     assert.equal(result.wechatSwitch.active, true);
     assert.equal((await invoke(session, 'create', args)).stage, 'wechat_switch_busy');
+    assert.equal((await (await direct()).json()).stage, 'wechat_switch_busy');
     await request(false);
     await emit({}, 'turn/end', 1);
     await emit(session, 'turn/end', 2);
@@ -151,7 +173,7 @@ test('owner setting is off by default, persists, and only applies to an isolated
     assert.ok(calls[0][1].token && calls[0][1].token === calls[1][1].token);
     const status = await invoke(session, 'list');
     assert.equal(status.wechatSwitch.enabled, false);
-    assert.equal(status.recentTaskChecks[0].wechatSwitch.restored, true);
+    assert.equal(status.recentTaskChecks[0].wechatSwitch.virtualExited, true);
   } finally {
     await unlink(join(dir, 'wechat-switch.json')).catch(() => {});
     await rmdir(dir);

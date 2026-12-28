@@ -1726,6 +1726,7 @@ from dshv.win32.wechat_switch import Switch
 _SWITCH = Switch(handle_desktop_create, handle_wechat_exit, _ensure_default_desktop_handle, _SESSIONS)
 
 _HANDLERS = {
+    "wechat.exit_primary": _SWITCH.exit_primary,
     "wechat.switch_start": _SWITCH.start,
     "wechat.switch_finish": _SWITCH.finish,
     "desktop.create": handle_desktop_create,
