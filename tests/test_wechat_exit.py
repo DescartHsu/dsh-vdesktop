@@ -89,6 +89,62 @@ class WeChatExitTests(unittest.TestCase):
             with patch.object(process, "window_info", return_value={"title": title}):
                 self.assertEqual(wx.tray.receiver(33, {"class": cls}), expected)
 
+    def test_custom_popup_requires_menu_context_and_complete_action(self):
+        with patch.object(wx.popup_access, "read_popup") as read, \
+             patch.object(wx.menu_ocr, "pixels") as pixels:
+            for labels in [("退出微信",), ("打开微信", "退出"), ("退出微信", "退出微信", "锁定")]:
+                read.return_value = items("微信", *labels)
+                self.assertIsNone(wx._read_menu(8, [0, 0, 250, 300], custom=True))
+            read.return_value = items("微信", "打开微信", "退出登录", "退出微信")
+            self.assertEqual(wx._read_menu(8, [0, 0, 250, 300], custom=True), (60, 100))
+            pixels.assert_not_called()
+
+    def test_painted_nav_requires_one_stable_icon(self):
+        for scale in (1, 2):
+            w, h = 72*scale, 160*scale
+            raw = bytearray([230]*w*h*4)
+            def bars(n):
+                for i in range(n, n+18*scale, 7*scale):
+                    for y in range(i, i+2*scale):
+                        pos = 4*(w*y+20*scale)
+                        raw[pos:pos+80*scale] = bytes([40]*80*scale)
+            self.assertIsNone(wx.wechat_nav._bars(raw, w, h, scale))
+            bars(110*scale)
+            self.assertIsNotNone(wx.wechat_nav._bars(raw, w, h, scale))
+            if scale == 1:
+                with patch.object(wx.wechat_nav, "_strip", side_effect=[raw, bytes(len(raw))]), \
+                     patch.object(wx.wechat_nav.cap.user32, "GetDpiForWindow", return_value=96, create=True):
+                    self.assertIsNone(wx.wechat_nav.menu_point(8, [0, 0, 900, 640]))
+            bars(50*scale)
+            self.assertIsNone(wx.wechat_nav._bars(raw, w, h, scale))
+
+    def test_unexpected_popup_stops_before_further_tray_events(self):
+        win = {11: {"pid": 8, "class": "Tray", "visible": False}}
+        selected = (11, "wx", [])
+        def show(*args, **kwargs):
+            win[12] = {"pid": 8, "class": "dialog", "visible": True}
+        with patch.object(wx, "_safe", return_value=True), \
+             patch.object(wx, "_windows", return_value=win), \
+             patch.object(wx, "_select", return_value=[selected]), \
+             patch.object(wx, "_new_popup", side_effect=show), \
+             patch.object(wx._user, "PostMessageW", return_value=True) as post, \
+             patch.object(wx, "_main_menu") as main:
+            result = wx._attempt(2, 1, 8, {8: 42}, time.monotonic()+5)
+            self.assertEqual(result["stage"], "unexpected_popup")
+            self.assertFalse(result["exitClicked"])
+            main.assert_not_called()
+            post.assert_called_once()
+
+    def test_disabled_menu_does_not_use_visual_fallback(self):
+        with patch.object(wx, "_main", return_value=True), patch.object(wx._user, "IsIconic", return_value=False), \
+             patch.object(process, "window_info", return_value={"rect": [0, 0, 900, 580]}), \
+             patch.object(wx.popup_access, "read_buttons", return_value=[("菜单", 20, 500, 20, 20, False)]), \
+             patch.object(wx.wechat_nav, "menu_point") as visual:
+            details = {}
+            self.assertIsNone(wx._main_menu({10: {"pid": 12}}, details))
+            self.assertEqual(details["mainMenu"], "disabled")
+            visual.assert_not_called()
+
     def test_same_name_alone_is_not_ownership(self):
         tree = {20: (12, "weixin.exe"), 30: (1, "weixin.exe")}
         with patch.object(wx.instances, "_image", return_value=r"c:\app\weixin.exe") as path, \
@@ -168,6 +224,12 @@ class WeChatExitTests(unittest.TestCase):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
                 self.check_tray(Path(folder), mode, stage)
 
+    @unittest.skipUnless(importlib.util.find_spec("PyQt5"), "optional PyQt5 fixture")
+    def test_weixin_tray_compatibility(self):
+        for mode in ("wx_pair", "wx_id", "wx_visual", "wx_custom"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
+                self.check_tray(Path(folder), mode, "exited")
+
     def check_tray(self, folder, mode, stage):
         rpc._capture_primary_shell_pids()
         name = "dshv-test-" + uuid.uuid4().hex
@@ -184,10 +246,24 @@ class WeChatExitTests(unittest.TestCase):
             self.assertEqual(rpc.handle_wechat_exit(params)["stage"], "not_wechat")
             with patch.object(wx, "_image", return_value="weixin.exe"):
                 self.assertEqual(rpc.handle_desktop_processes(params)["wechatPids"], [child["pid"]])
-                result = rpc.handle_wechat_exit(params)
+                if mode == "wx_id":
+                    with patch.object(wx.tray, "registered", return_value=[(1, (20, 20, 40, 40))]), \
+                         patch.object(wx.tray, "right_click", return_value=False):
+                        result = rpc.handle_wechat_exit(params)
+                else:
+                    result = rpc.handle_wechat_exit(params)
             self.assertEqual(result["stage"], stage, result)
             if mode == "wx":
                 self.assertEqual(result["attempts"], ["tray_context", "tray_right_up"])
+            if mode == "wx_pair":
+                self.assertEqual(result["attempts"][-1], "tray_right_click")
+            if mode == "wx_id":
+                self.assertEqual(result["attempts"], ["tray_context"])
+            if mode == "wx_visual":
+                self.assertEqual(result["mainMenu"], "icon")
+                self.assertEqual(result["attempts"][-1], "main_menu")
+            if mode == "wx_custom":
+                self.assertTrue(result["customMenu"])
             if mode == "main":
                 self.assertEqual(result["attempts"], ["main_menu"])
             self.assertEqual(result["exited"], stage == "exited")

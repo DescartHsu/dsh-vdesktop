@@ -2,10 +2,11 @@
 import ctypes as c
 import ntpath
 import re
+import subprocess
 import time
 from contextlib import ExitStack
 
-from . import dpi, input_chain, instances, menu_ocr, popup_access, process, wechat_tray as tray
+from . import dpi, input_chain, instances, menu_ocr, popup_access, process, wechat_nav, wechat_tray as tray
 
 _user = c.windll.user32
 _kernel = c.windll.kernel32
@@ -67,17 +68,28 @@ def _target(items, confirmation=False, *, full=False):
     return targets[0] if len(targets) == 1 else None
 
 
-def _read_menu(hwnd, rect, *, full=False):
-    items = popup_access.read_popup(hwnd)
+_MENU_CONTEXT = {"打开微信", "显示微信", "锁定", "锁定微信", "关闭声音", "设置", "意见反馈",
+                 "帮助与反馈", "迁移与备份", "聊天记录管理", "openwechat", "lock", "settings"}
+
+
+def _read_menu(hwnd, rect, *, full=False, custom=False):
+    try:
+        items = popup_access.read_popup(hwnd)
+    except (RuntimeError, OSError):
+        items = []
     # Exclude the popup's own accessible name. Never override disabled items.
     if any(_label(item[0]) in _EXIT | _SHORT for item in items[1:]):
-        return _target(items[1:], full=full)
+        if custom and not any(_label(row[0]) in _MENU_CONTEXT for row in items[1:]):
+            return None
+        return _target(items[1:], full=full or custom)
     left, top, right, bottom = rect
     width, height = right - left, bottom - top
     raw = menu_ocr.pixels(hwnd, width, height)
     lines = menu_ocr.recognize(raw, width, height)
     # Custom Qt menus sometimes expose no accessible children. OCR must read
     # the full app name, never a possibly truncated "退出登录" prefix.
+    if custom and not any(_label("".join(w[0] for w in line)) in _MENU_CONTEXT for line in lines):
+        return None
     matches = []
     for line in lines:
         if not line or _label("".join(word[0] for word in line)) not in _EXIT:
@@ -92,10 +104,15 @@ def _read_menu(hwnd, rect, *, full=False):
 
 
 def _visible(windows):
-    return {h for h, w in windows.items() if w["visible"]}
+    return {h for h, w in windows.items() if w["visible"] and w.get("class") not in instances._AUXILIARY}
 
 
-def _new_popup(hdesk, pid, before, confirmation, timeout):
+def _standard_menu(cls):
+    return cls == "#32768" or (re.match(r"^Qt\w*QWindow", cls)
+                               and any(tag in cls for tag in ("Popup", "Tool", "SaveBits")))
+
+
+def _new_popup(hdesk, pid, before, confirmation, timeout, *, custom=False):
     until = time.monotonic() + timeout
     while time.monotonic() < until:
         found = []
@@ -107,9 +124,15 @@ def _new_popup(hdesk, pid, before, confirmation, timeout):
             cls = win["class"]
             if not re.match(r"^Qt\w*QWindow", cls) and cls != ("#32770" if confirmation else "#32768"):
                 continue
-            if not confirmation and cls != "#32768" and not any(tag in cls for tag in ("Popup", "Tool", "SaveBits")):
-                continue
-            rect = process.window_info(h)["rect"]
+            info = process.window_info(h)
+            rect = info["rect"]
+            if not confirmation and not _standard_menu(cls):
+                # Custom Weixin menus can use a frameless Qt window with the app title.
+                if (not custom or _label(info["title"]) not in {"", "微信", "weixin", "wechat"}
+                        or not 80 <= rect[2]-rect[0] <= 560
+                        or not 60 <= rect[3]-rect[1] <= 1000
+                        or not (_user.GetWindowLongW(h, -16) & 0x80000000)):
+                    continue
             if 40 <= rect[2]-rect[0] <= 1024 and 20 <= rect[3]-rect[1] <= 1440:
                 found.append((h, rect))
         if len(found) == 1:
@@ -183,9 +206,10 @@ def _select(windows):
     return found
 
 
-def _main_menu(windows):
+def _main_menu(windows, details):
     candidates = [(h, w) for h, w in windows.items() if _main(h, w) and not _user.IsIconic(h)]
     if len(candidates) != 1:
+        details["mainMenu"] = "not_visible" if not candidates else "ambiguous"
         return None
     hwnd, win = candidates[0]
     rect = process.window_info(hwnd)["rect"]
@@ -195,12 +219,27 @@ def _main_menu(windows):
     try:
         buttons = popup_access.read_buttons(hwnd)
     except (OSError, RuntimeError):
-        return None
-    points = [(x+w//2, y+h//2) for s, x, y, w, h, enabled in buttons
-              if enabled and _label(s) in {"菜单", "主菜单", "更多", "设置及其他", "menu", "mainmenu", "more"}
-              and 0 < w <= 120 and 0 < h <= 120 and l <= x < l+(r-l)//5 and t+(b-t)//2 <= y < b]
+        buttons = []
+    labels = {"菜单", "主菜单", "更多", "设置及其他", "设置及其它", "更多选项",
+              "menu", "mainmenu", "more", "settingsandmore"}
+    points = [((x+w//2, y+h//2), enabled) for s, x, y, w, h, enabled in buttons
+              if _label(s) in labels and 0 < w <= 120 and 0 < h <= 120
+              and l <= x < l+(r-l)//5 and t+(b-t)//2 <= y < b]
     if len(points) == 1:
-        return win["pid"], (hwnd, rect), points[0]
+        if not points[0][1]:
+            details["mainMenu"] = "disabled"
+            return None
+        details["mainMenu"] = "accessible"
+        return win["pid"], (hwnd, rect), points[0][0]
+    if not points:
+        try:
+            point = wechat_nav.menu_point(hwnd, rect)
+        except (RuntimeError, OSError):
+            point = None
+        if point:
+            details["mainMenu"] = "icon"
+            return win["pid"], (hwnd, rect), point
+    details["mainMenu"] = "unverified" if not points else "ambiguous"
     return None
 
 
@@ -227,11 +266,15 @@ def _open_menu(hdesk, default, owners, windows, selected, deadline, details):
     before = _visible(windows)
 
     def wait():
-        menu = _new_popup(hdesk, owners, before, False, min(1.35, deadline-time.monotonic()))
+        menu = _new_popup(hdesk, owners, before, False, min(1.5, deadline-time.monotonic()),
+                          custom=not isinstance(default, _PrimaryExit))
         if menu:
-            owner = process.window_info_fast(menu[0])["pid"]
-            if owner in owners:
-                return owner, menu
+            info = process.window_info_fast(menu[0])
+            if info["pid"] in owners:
+                details["customMenu"] = not _standard_menu(info["class"])
+                return info["pid"], menu
+        if changed():
+            details["unexpectedPopup"] = True
         return None, None
 
     def changed():
@@ -254,25 +297,42 @@ def _open_menu(hdesk, default, owners, windows, selected, deadline, details):
                     return owner, menu
         if kind != "shell":
             width, height = dpi.primary_screen_size()
-            anchor = ((height // 2) << 16) | (width // 2)
-            # Prefer the Qt context event, then the legacy right-button release.
-            for event, method in ((0x007B, "tray_context"), (0x0205, "tray_right_up")):
-                if not _safe(hdesk, default, owners, deadline):
-                    return pid, None
-                current = _windows(hdesk, pid)
-                if hwnd not in current or tray.receiver(hwnd, current[hwnd]) != kind:
-                    return pid, None
+            uid, rect = icons[0] if icons else (0, None)
+            x, y = width // 2, height // 2
+            if rect and 0 < rect[2]-rect[0] <= 160 and 0 < rect[3]-rect[1] <= 160:
+                x, y = (rect[0]+rect[2])//2, (rect[1]+rect[3])//2
+            anchor = ((y & 0xffff) << 16) | (x & 0xffff)
+            # Version 4 puts the icon ID in HIWORD(lParam). Older callbacks
+            # expect it in wParam and some require a complete right click.
+            events = [("tray_context", anchor, (uid << 16 | 0x007B,)),
+                      ("tray_right_up", uid, (0x0205,))]
+            if not isinstance(default, _PrimaryExit):
+                events.append(("tray_right_click", uid, (0x0204, 0x0205)))
+            for method, wp, messages in events:
                 if changed():
+                    details["unexpectedPopup"] = True
                     return None, None
-                if _user.PostMessageW(hwnd, 0x8000 + 101, anchor if event == 0x007B else 0, event):
+                current = {h: w for p in owners for h, w in _windows(hdesk, p).items()}
+                if (not _safe(hdesk, default, owners, deadline) or hwnd not in current
+                        or current[hwnd]["pid"] != pid or _select(current) != [selected]):
+                    details["instanceChanged"] = True
+                    return None, None
+                if all(_user.PostMessageW(hwnd, 0x8000 + 101, wp, event) for event in messages):
                     details["attempts"].append(method)
                     owner, menu = wait()
-                    if menu:
+                    if menu or details.get("unexpectedPopup"):
                         return owner, menu
+                else:
+                    details["postFailed"] = True
+                    return None, None
 
     if isinstance(default, _PrimaryExit):
         return None, None  # never search chat content or the active taskbar
-    target = _main_menu(windows)
+    if changed():
+        details["unexpectedPopup"] = True
+        return None, None
+    fresh = {h: w for p in owners for h, w in _windows(hdesk, p).items()}
+    target = _main_menu(fresh, details)
     if target:
         pid, popup, point = target
         if (_safe(hdesk, default, owners, deadline) and not changed()
@@ -314,12 +374,19 @@ def _attempt(hdesk, default, pid, owners, deadline):
         return result("instance_changed")
     owner, menu = _open_menu(hdesk, default, owners, windows, found[0] if found else None, deadline, details)
     if not menu:
+        if details.get("instanceChanged"):
+            return result("instance_changed")
+        if details.get("unexpectedPopup"):
+            return result("unexpected_popup")
+        if details.get("postFailed"):
+            return result("tray_post_failed")
         return result("menu_not_opened" if found or details["attempts"] else "tray_missing")
     details["menuPid"] = owner
     time.sleep(.2)
     try:
-        point = _read_menu(*menu, full=isinstance(default, _PrimaryExit) or details["attempts"][-1] == "main_menu")
-    except (RuntimeError, OSError):
+        point = _read_menu(*menu, full=isinstance(default, _PrimaryExit) or details["attempts"][-1] == "main_menu",
+                           custom=details.get("customMenu", False))
+    except (RuntimeError, OSError, subprocess.TimeoutExpired):
         return result("exit_item_not_verified")
     if not point:
         return result("exit_item_not_verified")

@@ -56,7 +56,7 @@ function buildTools(supervisor: SidecarSupervisor, tasks: ReturnType<typeof atta
     }),
     ({
       name: 'vdesk_wechat_exit',
-      description: '正常退出本次虚拟桌面微信。核对主进程、关联进程和托盘（含折叠图标），必要时尝试微信主菜单，退出后复查进程。仅 exited=true 可报告成功。失败读取 stage、attempts、exitClicked、remainingPids。图标不唯一或弹窗待核实时停止，不得退出登录、强杀或关闭桌面代替。',
+      description: '正常退出本次虚拟桌面微信。核对主进程、关联进程和托盘（含折叠图标），必要时尝试微信主菜单，退出后复查进程。仅 exited=true 可报告成功。失败时报告 stage、attempts、receiver、registeredIcons、mainMenu、exitClicked、remainingPids。若 menu_not_opened 且 mainMenu=not_visible，可先在同一虚拟桌面还原本次微信主窗口再重试一次。图标不唯一或弹窗待核实时停止，不得退出登录、强杀或关闭桌面代替。',
       parameters: {
         type: 'object',
         properties: {

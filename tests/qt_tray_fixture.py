@@ -44,7 +44,7 @@ if mode in ("main", "enter", "qr"):
         button.clicked.connect(lambda: state.with_suffix(".entered").touch())
         app.setQuitOnLastWindowClosed(True)
     main.show()
-elif mode == "wx":
+elif mode in ("wx", "wx_pair", "wx_id", "wx_visual", "wx_custom"):
     # A distinct hidden receiver that understands only the legacy right-up event.
     import ctypes as c
     from ctypes import wintypes as wt
@@ -53,10 +53,48 @@ elif mode == "wx":
     user.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
     user.DefWindowProcW.restype = c.c_ssize_t
 
+    pressed = False
+    if mode == "wx_visual":
+        from PyQt5.QtGui import QPainter, QColor
+        class Nav(QWidget):
+            def paintEvent(self, event):
+                painter = QPainter(self)
+                painter.fillRect(self.rect(), QColor("#292929"))
+                for y in (12, 19, 26):
+                    painter.fillRect(10, y, 20, 2, QColor("#ddddee"))
+
+            def mouseReleaseEvent(self, event):
+                menu.popup(QPoint(200, 200))
+
+        main = QWidget()
+        main.setWindowTitle("微信")
+        main.setGeometry(100, 100, 850, 590)
+        nav = Nav(main)
+        nav.setGeometry(10, 540, 40, 40)
+        main.show()
+    if mode == "wx_custom":
+        from PyQt5.QtCore import Qt
+        custom = QWidget(None, Qt.FramelessWindowHint | Qt.Window)
+        custom.setWindowTitle("微信")
+        custom.setGeometry(200, 200, 180, 170)
+        for i, label in enumerate(("打开微信", "锁定", "退出登录", "退出微信")):
+            b = QPushButton(label, custom)
+            b.setGeometry(5, 5+i*40, 170, 36)
+            if i == 3:
+                b.clicked.connect(exit_app)
+            else:
+                b.clicked.connect(lambda: state.with_suffix(".logout").touch())
+
     @proc
     def callback(h, msg, wp, lp):
-        if msg == 0x8000 + 101 and lp == 0x0205:
-            menu.popup(QPoint(200, 200))
+        global pressed
+        if msg == 0x8000 + 101:
+            if mode == "wx_custom" and lp == 0x7b:
+                custom.show()
+            elif ((mode == "wx" and lp == 0x0205) or (mode == "wx_pair" and pressed and lp == 0x0205)
+                  or (mode == "wx_id" and lp == (1 << 16 | 0x007b))):
+                menu.popup(QPoint(200, 200))
+            pressed = lp == 0x0204
             return 0
         return user.DefWindowProcW(h, msg, wp, lp)
 

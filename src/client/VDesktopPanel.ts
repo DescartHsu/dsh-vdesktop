@@ -669,7 +669,11 @@ export class VDesktopPanel {
         const reasons: Record<string, string> = {
           confirmation_required: '请核对微信弹窗',
           still_running: '微信仍在运行',
-          menu_not_opened: '未打开微信托盘菜单',
+          menu_not_opened: result.mainMenu === 'not_visible'
+            ? '请在虚拟桌面还原微信主窗口后重试'
+            : '未打开微信菜单，请在微信主窗口左下角的菜单中选择「退出微信」',
+          unexpected_popup: '出现其他微信窗口，请核对弹窗后重试',
+          tray_post_failed: '微信托盘未接收右键请求，请检查微信窗口',
           exit_item_not_verified: '未识别到安全的退出选项',
           tray_missing_or_ambiguous: '无法确定微信托盘图标',
           tray_missing: '未找到微信托盘图标或可用的主菜单',
