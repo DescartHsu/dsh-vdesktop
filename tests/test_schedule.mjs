@@ -11,14 +11,14 @@ const { outputFiles } = await build({
 const { registerTools } = await import('data:text/javascript;base64,' +
   Buffer.from(outputFiles[0].contents).toString('base64'));
 
-function fixture(call) {
+function fixture(call, switching) {
   const tools = new Map();
   let observe;
   const ctx = {
     tools: { register(t) { tools.set(t.name, t); } },
     on(event, cb) { assert.equal(event, 'session/event'); observe = cb; },
   };
-  registerTools({ ctx, supervisor: { call } });
+  registerTools({ ctx, supervisor: { call }, switching });
   return {
     invoke: (session, name, args = {}) => tools.get('vdesk_desktop_' + name).execute(args, { agent: { session } }),
     emit: (session, type, turn, kind) => observe(session, { type, data: { turn, source: { kind } } }),
@@ -83,5 +83,77 @@ test('scheduled tool call through bundled sidecar releases a finished job', { sk
     await supervisor.call('desktop.close', { name }).catch(() => {});
     await supervisor.shutdown();
     await unlink(path);
+  }
+});
+
+test('owner setting is off by default, persists, and only applies to an isolated scheduled turn', async () => {
+  const { mkdtemp, unlink, rmdir } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { outputFiles } = await build({ entryPoints: ['src/wechatSwitch.ts'], write: false, bundle: true,
+    platform: 'node', format: 'esm' });
+  const { WechatSwitch, registerWechatSettings } = await import('data:text/javascript;base64,' +
+    Buffer.from(outputFiles[0].contents).toString('base64'));
+  const dir = await mkdtemp(join(tmpdir(), 'dshv-settings-'));
+  const calls = [];
+  let route;
+  const call = async (method, args) => {
+    calls.push([method, args]);
+    if (method === 'wechat.switch_start') return { name: args.name, created: true, cleanupToken: 'cleanup',
+      wechatSwitch: { active: true, stage: 'virtual_started' } };
+    if (method === 'wechat.switch_finish') return { stage: 'reopened', restored: true };
+    if (method === 'desktop.task_finish') return { closed: true };
+    if (method === 'desktop.create') return { name: args.name, created: false };
+    if (method === 'desktop.list') return {};
+    throw new Error(method);
+  };
+  const settings = new WechatSwitch({ call }, dir);
+  const { invoke, emit } = fixture(call, settings);
+  const args = { exe: 'C:\\Weixin\\Weixin.exe', name: 'dshv-auto', _scheduled: true };
+  const session = {};
+  const start = (kind = 'schedule') => {
+    emit(session, 'turn/start', 1);
+    emit(session, 'user/message', 1, kind);
+  };
+  registerWechatSettings({ inject: (_, cb) => cb({ connection: { fetch: { register(r) { route = r; } } } }) }, settings);
+  const request = enabled => route.fetch(new Request('https://local' + route.path,
+    enabled === undefined ? {} : { method: 'POST', body: JSON.stringify({ enabled }), headers: { 'Content-Type': 'application/json' } }));
+  try {
+    assert.equal((await (await request()).json()).enabled, false);
+    assert.equal((await request('true')).status, 400);
+    start();
+    await invoke(session, 'create', args);
+    assert.equal(calls.pop()[0], 'desktop.create');
+    assert.equal((await request(true)).status, 200);
+    assert.equal(new WechatSwitch({ call }, dir).status().enabled, true);
+    start('user');
+    await invoke(session, 'create', args);
+    assert.equal(calls.pop()[1]._scheduled, false);
+    start();
+    emit(session, 'subagent/catalog', 1);
+    await invoke(session, 'create', args);
+    assert.equal(calls.pop()[0], 'desktop.create');
+    start();
+    await invoke(session, 'create', { ...args, keepDesktop: true });
+    await invoke(session, 'create', { ...args, reuseOnly: true });
+    assert.deepEqual(calls.splice(0).map(([m]) => m), ['desktop.create','desktop.create']);
+    assert.equal((await invoke(session, 'create', { ...args, args: 'bad' })).launched, false);
+    const result = await invoke(session, 'create', args);
+    assert.equal(result.cleanupToken, undefined);
+    assert.equal(result.wechatSwitch.active, true);
+    assert.equal((await invoke(session, 'create', args)).stage, 'wechat_switch_busy');
+    await request(false);
+    await emit({}, 'turn/end', 1);
+    await emit(session, 'turn/end', 2);
+    assert.equal(calls.length, 1);
+    await emit(session, 'turn/end', 1);
+    await emit(session, 'turn/end', 1);
+    assert.deepEqual(calls.map(([m]) => m), ['wechat.switch_start', 'wechat.switch_finish', 'desktop.task_finish']);
+    assert.ok(calls[0][1].token && calls[0][1].token === calls[1][1].token);
+    const status = await invoke(session, 'list');
+    assert.equal(status.wechatSwitch.enabled, false);
+    assert.equal(status.recentTaskChecks[0].wechatSwitch.restored, true);
+  } finally {
+    await unlink(join(dir, 'wechat-switch.json')).catch(() => {});
+    await rmdir(dir);
   }
 });

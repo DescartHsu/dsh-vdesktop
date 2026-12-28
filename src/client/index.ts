@@ -60,12 +60,71 @@ export function install(loader: {
     id: 'dsh-vdesktop',
     factory: (require: (m: string) => unknown) => {
       const React = require('react') as {
+        Fragment: unknown;
         createElement: (type: unknown, props: Record<string, unknown> | null, ...children: unknown[]) => unknown;
         useState: <T>(init: T) => [T, (v: T | ((prev: T) => T)) => void];
         useEffect: (fn: () => void | (() => void), deps?: unknown[]) => void;
         useRef: <T>(init: T) => { current: T };
       };
       const h = React.createElement;
+
+      function SwitchControl() {
+        const [state, setState] = React.useState<{enabled:boolean; active:boolean; stage:string} | null>(null);
+        const [confirming, setConfirming] = React.useState(false);
+        const [busy, setBusy] = React.useState(false);
+        const [error, setError] = React.useState('');
+        const version = React.useRef(0);
+        const update = async (enabled?: boolean) => {
+          const id = ++version.current;
+          const save = enabled !== undefined;
+          if (save) setBusy(true);
+          try {
+            const response = await fetch('/api/dsh-vdesktop/wechat-switch', {
+              cache: 'no-store', signal: AbortSignal.timeout(5000),
+              ...(save ? { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ enabled }) } : {}),
+            });
+            if (!response.ok) throw Error();
+            const data = await response.json();
+            if (typeof data.enabled !== 'boolean') throw Error();
+            if (version.current === id) {
+              setState(data); setError('');
+              if (save) setConfirming(false);
+            }
+          } catch {
+            if (version.current === id) setError(save ? '保存失败，请重试' : '无法读取微信设置');
+          } finally { if (save) setBusy(false); }
+        };
+        React.useEffect(() => {
+          if (busy) return;
+          void update();
+          const timer = setInterval(() => void update(), 6000);
+          return () => clearInterval(timer);
+        }, [busy]);
+        const style = { color: '#eef2f7', padding: '4px 9px', border: '1px solid #555',
+          borderRadius: 5, cursor: busy ? 'wait' : 'pointer', background: '#30343a', font: 'inherit' };
+        const warning = '仅限独立定时任务。将正常退出主桌面微信，任务结束后尝试重新打开。可能中断通话或传输，仍可能需要扫码。';
+        const labels: Record<string, string> = { switching: '正在切换', virtual_started: '任务使用中',
+          restoring: '正在恢复', reopened: '主桌面已重新打开', already_open: '主桌面已运行',
+          finished: '任务已结束', primary_busy: '主桌面微信忙，已跳过', primary_ambiguous: '实例不唯一，已跳过',
+          restore_unconfirmed: '请检查主桌面微信', virtual_still_running: '虚拟微信未退出，请核对',
+          primary_exit_failed: '主桌面微信未退出', conflict: '已有其他微信实例', invalid_client: '请核对微信路径' };
+        return h(React.Fragment, null,
+          h('button', { type: 'button', role: 'switch', 'aria-label': '微信自动切换',
+            'aria-checked': !!state?.enabled, disabled: busy || !state, title: warning,
+            style: { ...style, background: state?.enabled ? '#13533e' : '#30343a' },
+            onClick: () => state?.enabled ? void update(false) : setConfirming(v => !v) },
+            '微信自动切换 · ' + (state ? (state.enabled ? '开' : '关') : '…')),
+          error && h('span', { role: 'alert', style: { color: '#ffc68b' } }, error),
+          state && state.stage !== 'idle' && h('span', { role: 'status', style: { color: '#bed6f7' } },
+            labels[state.stage] ?? '请检查微信 · ' + state.stage),
+          confirming && !state?.enabled && h('div', { style: { order: 1, flexBasis: '100%', display: 'flex',
+            gap: 8, alignItems: 'center', flexWrap: 'wrap', background: '#212832', padding: 10, borderRadius: 6 } },
+            h('span', { style: { flex: '1 1 240px', lineHeight: 1.6 } }, warning),
+            h('button', { type: 'button', style, disabled: busy, onClick: () => setConfirming(false) }, '取消'),
+            h('button', { type: 'button', style: { ...style, background: '#16533e' }, disabled: busy,
+              onClick: () => void update(true) }, '确认开启')));
+      }
 
       return {
         inject: ['slots', 'locale'],
@@ -325,6 +384,7 @@ export function install(loader: {
                           },
                           '⟳',
                         ),
+                        h(SwitchControl, null),
                         h('span', { style: { flex: 1, alignSelf: 'stretch' }, onDoubleClick: toggleSize }),
                         h('button', {
                           type: 'button', onClick: toggleSize, 'aria-pressed': expanded,

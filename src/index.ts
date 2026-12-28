@@ -6,6 +6,7 @@ import { registerTools } from './tools/index.js';
 import { attachModelGuard } from './modelGuard.js';
 import { sweepOnBoot } from './orphanSweep.js';
 import { GUIDANCE } from './guidance.js';
+import { WechatSwitch, registerWechatSettings } from './wechatSwitch.js';
 
 export const name = 'dsh-vdesktop';
 export const inject = ['tools'];
@@ -14,7 +15,9 @@ export function apply(ctx: Context, raw: Partial<VDesktopConfig> = {}): void {
   const cfg: VDesktopConfig = { ...defaultConfig, ...raw };
   const supervisor = new SidecarSupervisor(cfg);
 
-  registerTools({ ctx, supervisor });
+  const switching = new WechatSwitch(supervisor);
+  registerWechatSettings(ctx, switching);
+  registerTools({ ctx, supervisor, switching });
 
   attachModelGuard(ctx);
   void sweepOnBoot(supervisor);
@@ -37,6 +40,7 @@ export function apply(ctx: Context, raw: Partial<VDesktopConfig> = {}): void {
 
   ctx.effect(() => async () => {
     const frame = await frameReady;
+    await switching.stop();
     await Promise.all([frame?.close(), supervisor.shutdown()]);
   });
 

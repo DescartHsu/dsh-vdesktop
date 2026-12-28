@@ -204,10 +204,20 @@ def _main_menu(windows):
     return None
 
 
+class _PrimaryExit:
+    """Internal only. No tool parameter or desktop string can select this route."""
+    def __init__(self, desktop, pid, handle, guard):
+        self.desktop, self.pid, self.handle, self.guard = desktop, pid, handle, guard
+
+
 def _safe(hdesk, default, owners, deadline):
     if time.monotonic() >= deadline or not default:
         return False
-    if process.desktop_processes(default).intersection(owners):
+    if isinstance(default, _PrimaryExit):
+        if (hdesk != default.desktop or owners != {default.pid: default.handle}
+                or not default.guard()):
+            return False
+    elif process.desktop_processes(default).intersection(owners):
         return False
     return (set(owners) <= process.desktop_processes(hdesk)
             and all(_kernel.WaitForSingleObject(h, 0) == 258 for h in owners.values()))
@@ -231,7 +241,7 @@ def _open_menu(hdesk, default, owners, windows, selected, deadline, details):
         hwnd, kind, icons = selected
         pid = windows[hwnd]["pid"]
         details.update(trayPid=pid, receiver=kind, registeredIcons=len(icons))
-        if len(icons) == 1 and _safe(hdesk, default, owners, deadline):
+        if not isinstance(default, _PrimaryExit) and len(icons) == 1 and _safe(hdesk, default, owners, deadline):
             uid, rect = icons[0]
             def still_safe():
                 return (_safe(hdesk, default, owners, deadline) and hwnd in _windows(hdesk, pid)
@@ -260,6 +270,8 @@ def _open_menu(hdesk, default, owners, windows, selected, deadline, details):
                     if menu:
                         return owner, menu
 
+    if isinstance(default, _PrimaryExit):
+        return None, None  # never search chat content or the active taskbar
     target = _main_menu(windows)
     if target:
         pid, popup, point = target
@@ -306,7 +318,7 @@ def _attempt(hdesk, default, pid, owners, deadline):
     details["menuPid"] = owner
     time.sleep(.2)
     try:
-        point = _read_menu(*menu, full=details["attempts"][-1] == "main_menu")
+        point = _read_menu(*menu, full=isinstance(default, _PrimaryExit) or details["attempts"][-1] == "main_menu")
     except (RuntimeError, OSError):
         return result("exit_item_not_verified")
     if not point:

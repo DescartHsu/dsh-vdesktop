@@ -167,6 +167,9 @@ def _require(params, key):
 
 
 def _open_or_get(name: str) -> int:
+    if (not isinstance(name, str) or not name or "\x00" in name or "\\" in name
+            or name.casefold() in ("default", "winlogon", "disconnect")):
+        raise _BadParams("invalid or reserved desktop name")
     name = next((n for n in _SESSIONS if n.casefold() == name.casefold()), name)
     h = _SESSIONS.get(name)
     if h:
@@ -1709,6 +1712,8 @@ def handle_desktop_launch(params):
     if not name:
         raise _BadParams("missing required param: desktop")
     _require(params, "exe")
+    if params.get("name") and params["name"] != name:
+        raise _BadParams("desktop name mismatch")
     hdesk = _open_or_get(name)
     try:
         _TASK_DESKTOPS.pop(name.casefold(), None)
@@ -1717,7 +1722,12 @@ def handle_desktop_launch(params):
         return {"ok": False, "error": "launch timeout"}
     except Exception as e:
         return {"ok": False, "error": repr(e)}
+from dshv.win32.wechat_switch import Switch
+_SWITCH = Switch(handle_desktop_create, handle_wechat_exit, _ensure_default_desktop_handle, _SESSIONS)
+
 _HANDLERS = {
+    "wechat.switch_start": _SWITCH.start,
+    "wechat.switch_finish": _SWITCH.finish,
     "desktop.create": handle_desktop_create,
     "desktop.inspect": handle_desktop_inspect,
     "desktop.task_finish": handle_task_finish,

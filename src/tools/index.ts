@@ -1,10 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { SidecarSupervisor } from '../supervisor.js';
 import { attachEvents } from '../events.js';
+import type { WechatSwitch } from '../wechatSwitch.js';
 
 export interface ToolContext {
   ctx: Context;
   supervisor: SidecarSupervisor;
+  switching?: WechatSwitch;
 }
 
 // 统一的 render：把 JSON 结果渲染为单个 text ContentBlock。
@@ -32,7 +34,8 @@ function buildTools(supervisor: SidecarSupervisor, tasks: ReturnType<typeof atta
     }),
     ({
       name: 'vdesk_desktop_create',
-      description: '创建虚拟桌面并启动应用。定时任务先用 vdesk_desktop_inspect 检查旧实例，确认属于本任务后可指定原 name 和 reuseOnly=true。pid 为启动器，windowPid 为实际窗口进程。windowReady=false 时查 stage 并复查实例，不重复启动或盲输。退出微信请用 vdesk_wechat_exit。定时任务结束自动检查新建桌面，仍在运行的应用会保留。',
+      description: '创建虚拟桌面并启动应用。定时任务先用 vdesk_desktop_inspect 检查旧实例，确认属于本任务后可指定原 name 和 reuseOnly=true。微信自动切换开启时，独立定时任务用新的 dshv- 桌面名和微信完整路径，不传启动参数。检查 wechatSwitch 和实际页面，进入微信点击不代表登录成功，需扫码、确认或有冲突时停止。任务结束会尝试正常退出本轮微信并重新打开原来的主桌面微信。pid 为启动器，windowPid 为实际窗口进程。windowReady=false 时查 stage，勿重复启动或盲输。',
+      timeoutMs: 90000,
       parameters: {
         type: 'object',
         properties: {
@@ -224,7 +227,7 @@ function buildTools(supervisor: SidecarSupervisor, tasks: ReturnType<typeof atta
  ];
 }
 
-export function registerTools({ ctx, supervisor }: ToolContext): void {
+export function registerTools({ ctx, supervisor, switching }: ToolContext): void {
   try {
     const computerUse: any = (ctx as any).computerUse;
     if (computerUse && typeof computerUse.register === 'function') {
@@ -237,7 +240,7 @@ export function registerTools({ ctx, supervisor }: ToolContext): void {
   if (!tools || typeof tools.register !== 'function') {
     throw new Error('ctx.tools.register unavailable');
   }
-  for (const t of buildTools(supervisor, attachEvents(ctx, supervisor))) {
+  for (const t of buildTools(supervisor, attachEvents(ctx, supervisor, switching))) {
     tools.register(t);
   }
 }

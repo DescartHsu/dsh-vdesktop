@@ -32,13 +32,17 @@ menu.addAction("关闭声音")
 menu.addAction("锁定")
 menu.addAction("退出登录", lambda: state.with_suffix(".logout").touch())
 menu.addAction("退出微信", exit_app)
-if mode == "main":
+if mode in ("main", "enter", "qr"):
     main = QWidget()
     main.setWindowTitle("微信")
     main.setGeometry(100, 100, 550, 380)
-    button = QPushButton("菜单", main)
+    button = QPushButton({"enter": "进入微信", "qr": "扫码登录"}.get(mode, "菜单"), main)
     button.setGeometry(10, 310, 80, 40)
-    button.clicked.connect(lambda: menu.popup(QPoint(200, 200)))
+    if mode == "main":
+        button.clicked.connect(lambda: menu.popup(QPoint(200, 200)))
+    else:
+        button.clicked.connect(lambda: state.with_suffix(".entered").touch())
+        app.setQuitOnLastWindowClosed(True)
     main.show()
 elif mode == "wx":
     # A distinct hidden receiver that understands only the legacy right-up event.

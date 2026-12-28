@@ -45,7 +45,8 @@ for (const linker of ['hoisted', 'isolated']) {
       for (const file of ['lib/index.js', 'lib/client.js', 'cordis.patch.yml',
         'sidecar/dshv/__main__.py', 'sidecar/dshv/rpc_stdio.py', 'sidecar/dshv/win32/wechat_exit.py',
         'sidecar/dshv/win32/menu_ocr.py', 'sidecar/dshv/win32/popup_access.py',
-        'sidecar/dshv/win32/instances.py', 'sidecar/dshv/win32/wechat_tray.py']) {
+        'sidecar/dshv/win32/instances.py', 'sidecar/dshv/win32/wechat_tray.py',
+        'sidecar/dshv/win32/wechat_switch.py']) {
         assert.ok((await stat(join(pkg, file))).isFile(), `missing published file: ${file}`);
       }
       const plugin = await import(pathToFileURL(join(pkg, 'lib/index.js')).href + `?check=${Date.now()}`);

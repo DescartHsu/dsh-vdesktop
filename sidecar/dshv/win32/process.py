@@ -49,6 +49,8 @@ def create_process_on_desktop(
     args: str = "",
     cwd: str | None = None,
     wait_window_ms: int = 0,
+    *,
+    track: bool = True,
 ):
     """CreateProcessW with STARTUPINFO.lpDesktop = desktop_name.
 
@@ -96,7 +98,8 @@ def create_process_on_desktop(
     from .defs import DESKTOP_READ_OBJECTS, DESKTOP_ENUMERATE
 
     pid = pi.dwProcessId
-    _LAUNCHED_PROCESSES.setdefault(desktop_name.casefold(), {})[pid] = pi.hProcess
+    if track:
+        _LAUNCHED_PROCESSES.setdefault(desktop_name.casefold(), {})[pid] = pi.hProcess
     kernel32.CloseHandle(pi.hThread)
     hwnd = 0
     window_pid = None
@@ -121,6 +124,8 @@ def create_process_on_desktop(
     exit_code = DWORD()
     exited = (kernel32.WaitForSingleObject(pi.hProcess, 0) == 0 and
               kernel32.GetExitCodeProcess(pi.hProcess, byref(exit_code)))
+    if not track:
+        kernel32.CloseHandle(pi.hProcess)
     return {
         "pid": pid,
         "windowPid": window_pid,
