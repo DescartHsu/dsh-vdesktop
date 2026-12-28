@@ -19,13 +19,26 @@
 - 新建时 `pid` 是启动进程，`windowPid` 是实际窗口进程。默认等待 5 秒，可用 `waitWindowMs` 调整至 20 秒。定时任务默认不额外启动资源管理器，微信除外。需要任务栏、托盘或桌面图标时设置 `withShell: true`。如 `windowReady` 为假，请检查 `stage`、`exitCode`、`instances` 和 `unavailable`，不要直接重试。发现同名实例只能说明可能存在冲突。权限不足或需要提升权限会返回 Windows 错误，不会调整 UAC。
 - DSH 标记为定时任务的单一会话轮次结束时，插件检查本轮新建的 `dshv-*` 桌面，跳过复用桌面、混合输入、子任务委派和 `keepDesktop: true`。仍有应用或后台任务时保留桌面。用 `vdesk_desktop_list` 查看最近 32 条检查，`in_use` 表示进程仍在，`remaining` 表示 Windows 尚未释放桌面。仅 `closed: true` 代表已回收。
 
-## 正常退出微信（0.2.8）
+## 正常退出微信（0.2.10）
 
-在虚拟桌面面板点「开始」，若检测到支持的微信托盘图标，可点「退出微信 · PID …」。即使微信主窗口已隐藏，也可以通过托盘退出。原来的 × 仍然只关闭窗口。
+在虚拟桌面面板点「开始」，选择「退出微信 · PID …」。× 只关闭窗口，微信可能继续在后台运行。
 
-给 AI 的任务说明可以写「请记住本次微信主进程 PID，完成后调用 `vdesk_wechat_exit` 正常退出微信，仅在 `exited=true` 时报告成功」。工具需要 `desktop` 和 `pid`，例如 `{"desktop":"dshv-work","pid":12345}`。不要用关闭整个桌面来代替退出微信，关闭桌面会终止进程。
+定时任务可写「记住本次微信主进程 PID 和虚拟桌面名。完成后调用 `vdesk_wechat_exit` 正常退出微信，仅在 `exited=true` 时报告成功」。参数示例为 `{"desktop":"dshv-work","pid":12345}`。请传入本次实际运行的微信进程号，勿照抄示例或使用已经退出的启动器 PID。
 
-支持使用 Qt 托盘的 Windows 微信客户端。插件核对虚拟桌面、进程名和托盘窗口，调用右键菜单，优先读取辅助功能文字，必要时使用 Windows 本机 OCR 识别完整的「退出微信」。OCR 需要对应语言包，只读取弹出菜单，不上传图片。仅自动确认明确的客户端退出提示。遇到退出登录、备份中断、菜单不明确、无可用托盘或进程仍在运行时，工具返回 `exited=false` 和所处阶段 `stage`，请检查画面。插件不强杀微信，也不更改登录设置。是否免扫码由微信决定。
+- 插件识别标准 Qt 和微信专用的托盘窗口。只检查指定桌面中目标微信及经程序路径、启动时间和直接父子关系核对的关联进程。不会操作主桌面微信。
+- 插件检查系统托盘和已展开的隐藏图标区。图标折叠时可通过已识别的托盘接收窗口请求菜单。若未找到托盘或无法打开菜单，会尝试从可见微信主窗口的菜单按钮寻找完整的「退出微信」。菜单文字优先通过辅助功能读取，必要时用 Windows 本机 OCR 识别，需对应语言包。
+- 只有核对的进程都已结束才返回 `exited=true`。工具不会选择「退出登录」、强制结束进程或关闭整个桌面。遇到备份或通话提示，请先人工核对。下次能否免扫码由微信决定。
+
+失败时查看 `attempts`（尝试的菜单入口）、`exitClicked`（是否发出菜单点击）、`checkedPids`（核对的进程）和 `stage`。旧错误 `tray_missing_or_ambiguous` 已拆分。
+
+| stage | 含义 |
+| --- | --- |
+| tray_missing | 未找到可用的托盘或主菜单入口 |
+| tray_ambiguous | 存在多个无法区分的候选，未点击 |
+| menu_not_opened | 请求后未确认菜单打开 |
+| exit_item_not_verified | 未能唯一识别安全的退出选项 |
+| confirmation_required | 需要核对弹窗 |
+| still_running | 退出未确认，详见 remainingPids |
 
 ## 放大与操作（0.2.7）
 
@@ -81,16 +94,16 @@
 在已安装 DSH 命令行的 PowerShell 中，将插件加入桌面配置：
 
 ```powershell
-dsh plugin --profile desktop add dsh-vdesktop@0.2.9
+dsh plugin --profile desktop add dsh-vdesktop@0.2.10
 ```
 
-也可以将命令中的 `dsh-vdesktop@0.2.9` 换成 [GitHub 安装包](https://github.com/DescartHsu/dsh-vdesktop/releases/download/v0.2.9/dsh-vdesktop-0.2.9.tgz)的下载地址。
+也可以将命令中的 `dsh-vdesktop@0.2.10` 换成 [GitHub 安装包](https://github.com/DescartHsu/dsh-vdesktop/releases/download/v0.2.10/dsh-vdesktop-0.2.10.tgz)的下载地址。
 
 0.2.6 修复插件后台连接与卸载的竞争：卸载等待子进程及通信管道关闭，启动中的调用在卸载后不会继续写入已关闭的管道；并发调用共用一个后台进程。连接中断时不会自动重放创建桌面、启动程序和输入操作，避免操作已经执行却因响应丢失而重复打开窗口；下一次调用可以重新连接。此版本只修改 `dsh-vdesktop`，不修改 DSH 主程序。
 
 0.2.5 修复 Windows 内更新或重新安装时的 `EPERM ... rename ... dsh-vdesktop_tmp_* -> dsh-vdesktop`：内置 Python 后台改用独立临时代码副本，后台及其启动的应用不再把插件安装目录当工作目录。卸载时会回收代码副本，自定义后台命令和工作目录保持原样。
 
-**首次从 0.2.4 或更早版本升级**：旧进程已经占用目录，新安装包还没运行，无法替旧进程释放锁。请先保存虚拟桌面中的工作、关闭其中的应用，完整退出 DSH，再用上面的命令安装 0.2.9。若仍提示目录占用，重启 Windows 后先不打开 DSH，执行安装命令，再启动 DSH。后续更新不再受内置后台工作目录占用影响。
+**首次从 0.2.4 或更早版本升级**：旧进程已经占用目录，新安装包还没运行，无法替旧进程释放锁。请先保存虚拟桌面中的工作、关闭其中的应用，完整退出 DSH，再用上面的命令安装 0.2.10。若仍提示目录占用，重启 Windows 后先不打开 DSH，执行安装命令，再启动 DSH。后续更新不再受内置后台工作目录占用影响。
 
 从 0.2.1 或 0.2.2 升级时，请先从「应用 → 退出」完整退出 DSH，再运行上面的安装命令。旧版在热卸载时可能继续占用插件目录；0.2.3 修复了这项资源清理。
 
@@ -113,7 +126,7 @@ Test-Path "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-vdesktop\pack
 若返回 `False`，保存工作并完整退出 DSH，再执行强制补装，修复安装中断留下的缺失文件或链接：
 
 ```powershell
-dsh plugin --profile desktop add dsh-vdesktop@0.2.9 --force --registry=https://registry.npmjs.org
+dsh plugin --profile desktop add dsh-vdesktop@0.2.10 --force --registry=https://registry.npmjs.org
 $installExit = $LASTEXITCODE
 $packagePresent = Test-Path "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\dsh-vdesktop\package.json"
 Write-Host "安装退出码: $installExit；插件文件存在: $packagePresent"

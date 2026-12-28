@@ -600,7 +600,7 @@ export class VDesktopPanel {
       for (const pid of j.wechatPids ?? []) {
         const button = document.createElement('button');
         button.textContent = '退出微信 · PID ' + pid;
-        button.title = '通过托盘退出此微信客户端，保留登录设置';
+        button.title = '通过托盘或主菜单正常退出微信，不退出登录';
         Object.assign(button.style, { display: 'block', width: '100%', padding: '6px', marginBottom: '4px',
           color: '#baf0d2', background: '#214136', border: '1px solid #38624a', borderRadius: '4px', cursor: 'pointer' });
         button.onclick = async (ev) => {
@@ -672,6 +672,12 @@ export class VDesktopPanel {
           menu_not_opened: '未打开微信托盘菜单',
           exit_item_not_verified: '未识别到安全的退出选项',
           tray_missing_or_ambiguous: '无法确定微信托盘图标',
+          tray_missing: '未找到微信托盘图标或可用的主菜单',
+          tray_ambiguous: '找到多个微信托盘图标，未执行退出',
+          wrong_desktop: '此虚拟桌面没有对应的微信窗口',
+          instance_changed: '微信进程或桌面已变化，请重新检查',
+          unsafe_desktop: '无法排除主桌面微信，已停止操作',
+          menu_changed: '微信菜单已变化，请重新检查',
         };
         this._hideStartMenu();
         throw new Error(reasons[result.stage] ?? ('微信退出未确认 · ' + (result.stage || response.status)));

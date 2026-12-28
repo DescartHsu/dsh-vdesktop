@@ -397,7 +397,7 @@ def _list_app_windows(hdesk, exclude_pid=None, allow_classes_on_exclude=()):
         pid = info.get("pid")
         cls = info.get("class", "")
         if not cls or pid == me or cls == "Static" \
-                or cls in win_process._SHELL_CLASSES:
+                or cls in win_process._SHELL_CLASSES or "TrayIconMessageWindowClass" in cls:
             continue
         # m9d: shell 进程窗白名单（如 CabinetWClass 资源管理器文件夹窗）
         if exclude_pid and pid == exclude_pid and \

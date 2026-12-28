@@ -78,6 +78,7 @@ def window_state(hwnd):
     info = process.window_info_fast(hwnd)
     rect = RECT()
     visible = (info["visible"] and info["class"] not in _AUXILIARY
+               and "TrayIconMessageWindowClass" not in info["class"]
                and process.user32.GetWindowRect(hwnd, c.byref(rect))
                and rect.right - rect.left > 4 and rect.bottom - rect.top > 4)
     info["visible"] = bool(visible)
