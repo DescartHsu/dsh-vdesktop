@@ -1,5 +1,70 @@
 import type { Context } from '@deepseek-ai/cordis';
+import type { SidecarSupervisor } from './supervisor.js';
 
-export function attachEvents(_ctx: Context): void {
-  // M1：预留。后续在此挂载桌面事件、审计事件。
+type Turn = {
+  number: number;
+  scheduled: boolean;
+  mixed: boolean;
+  desktops: Map<string, string>;
+};
+
+// Associate creation with the session object and exact turn. A name alone
+// cannot distinguish a recycled desktop, a different job or an older run.
+export function attachEvents(ctx: Context, supervisor: SidecarSupervisor) {
+  const turns = new WeakMap<object, Turn>();
+  const checks = new Map<string, unknown>();
+  const record = (name: string, value: unknown) => {
+    checks.delete(name);
+    checks.set(name, value);
+    if (checks.size > 32) checks.delete(checks.keys().next().value!);
+  };
+  async function finish(turn: Turn) {
+    for (const [name, token] of turn.desktops) {
+      try {
+        const result = await supervisor.call<{ closed: boolean; stage: string }>(
+          'desktop.task_finish', { name, token }, 30000);
+        record(name, result);
+        if (!result.closed) ctx.logger?.warn?.('[dsh-vdesktop] ' + name + ' retained: ' + result.stage);
+      } catch (e) {
+        record(name, { name, stage: 'check_failed', closed: false });
+        ctx.logger?.warn?.('[dsh-vdesktop] task cleanup check failed: ' + String(e));
+      }
+    }
+  }
+  ctx.on?.('session/event', (session: object, event: any) => {
+    if (!session || typeof session !== 'object') return;
+    const { type, data } = event;
+    if (type === 'turn/start') {
+      turns.set(session, { number: data.turn, scheduled: false, mixed: false, desktops: new Map() });
+      return;
+    }
+    const turn = turns.get(session);
+    if (!turn) return;
+    if (type === 'user/message') {
+      const kind = data.source?.kind;
+      if (kind === 'schedule') turn.scheduled = true;
+      else if (!['memory', 'context', 'harness-context', 'working-directory', 'runtime-context',
+        'time-context', 'skill-catalog', 'agent-instructions', 'skill-invocation', 'todo-reminder',
+        'ptc-mode', 'tmux-context', 'model-selection', 'plan-mode'].includes(kind)) turn.mixed = true;
+    }
+    if (type === 'subagent/catalog') turn.mixed = true;
+    if (type === 'turn/end' && data.turn === turn.number) {
+      turns.delete(session);
+      if (turn.scheduled && !turn.mixed) return finish(turn);
+    }
+  });
+  return {
+    async create(p: any, exec: any) {
+      const turn = turns.get(exec?.agent?.session);
+      const scheduled = !!turn?.scheduled && !turn.mixed && p.keepDesktop !== true;
+      const response = await supervisor.call<any>('desktop.create', { ...p, _scheduled: scheduled });
+      const { cleanupToken, ...result } = response;
+      if (scheduled && cleanupToken && result.created) turn!.desktops.set(result.name, cleanupToken);
+      return result;
+    },
+    async list() {
+      const result = await supervisor.call<object>('desktop.list', {});
+      return { ...result, recentTaskChecks: Array.from(checks.values()) };
+    },
+  };
 }

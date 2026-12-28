@@ -5,6 +5,7 @@ desktops that are not currently visible — that is how we prove a process is
 really running inside our virtual desktop.
 """
 
+import os
 import time
 from ctypes import byref, c_void_p, create_unicode_buffer, sizeof, windll, wintypes
 from ctypes.wintypes import DWORD
@@ -98,6 +99,7 @@ def create_process_on_desktop(
     _LAUNCHED_PROCESSES.setdefault(desktop_name.casefold(), {})[pid] = pi.hProcess
     kernel32.CloseHandle(pi.hThread)
     hwnd = 0
+    window_pid = None
     title = ""
     rect = None
     # EnumDesktopWindows needs a desktop HANDLE, not the name.
@@ -106,7 +108,7 @@ def create_process_on_desktop(
     try:
         if wait_window_ms > 0 and hdesk:
             while True:
-                hwnd, title, rect = _find_first_window_of_pid(hdesk, pid)
+                hwnd, title, rect, window_pid = _find_first_window_of_pid(hdesk, pid, pi.hProcess)
                 if hwnd:
                     break
                 if time.perf_counter() >= deadline:
@@ -116,8 +118,15 @@ def create_process_on_desktop(
         if hdesk:
             close_desktop(hdesk)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    exit_code = DWORD()
+    exited = (kernel32.WaitForSingleObject(pi.hProcess, 0) == 0 and
+              kernel32.GetExitCodeProcess(pi.hProcess, byref(exit_code)))
     return {
         "pid": pid,
+        "windowPid": window_pid,
+        "exitCode": exit_code.value if exited else None,
+        "stage": ("child_window" if window_pid != pid else "window_ready") if hwnd else
+                 ("launcher_exited" if exited else "window_timeout" if wait_window_ms else "launched"),
         "hwnd": hwnd or None,
         "title": title or None,
         "windowReady": bool(hwnd),
@@ -254,32 +263,70 @@ def killable_pids(hdesk) -> set:
     return out
 
 
-def _find_first_window_of_pid(desktop_handle, pid, timeout_s=1.0):
-    """EnumDesktopWindows with a watchdog: conhost/cmd windows whose thread is
-    blocked (e.g. waiting in ReadConsole) make EnumDesktopWindows hang on its
-    internal SendMessage; a side thread + join(timeout) bounds the wait.
-    """
+def _find_first_window_of_pid(desktop_handle, pid, handle, timeout_s=1.0):
+    """Bound window probes; a launcher may already have handed off to its child."""
     import threading
+    from .instances import launched_window
 
-    res = {"v": (0, "", None)}
+    result = []
+    def probe():
+        win = launched_window(desktop_handle, pid, handle)
+        if win:
+            info = window_info(win["hwnd"])
+            if info["visible"] and window_info_fast(win["hwnd"])["pid"] == win["pid"]:
+                result.append((win["hwnd"], info["title"], info["rect"], win["pid"]))
 
-    def _run():
-        try:
-            for hwnd in enumerate_desktop_windows(desktop_handle):
-                got = wintypes.DWORD(0)
-                user32.GetWindowThreadProcessId(hwnd, byref(got))
-                if got.value == pid:
-                    info = window_info(hwnd)
-                    if info["visible"]:
-                        res["v"] = (hwnd, info["title"], info["rect"])
-                        return
-        except Exception:
-            pass
+    thread = threading.Thread(target=probe, daemon=True)
+    thread.start()
+    thread.join(timeout_s)
+    return result[0] if result else (0, "", None, None)
 
-    t = threading.Thread(target=_run, daemon=True)
-    t.start()
-    t.join(timeout_s)
-    return res["v"]
+
+def remaining_pids(name):
+    from .desktop import open_desktop, close_desktop
+    h = open_desktop(name)
+    try:
+        return busy_pids(name, h, None) if h else set()
+    finally:
+        if h:
+            close_desktop(h)
+
+
+def busy_pids(name, hdesk, shell_pid):
+    """Protect even hidden windows and launched processes without a GUI."""
+    from .instances import window_state
+    tracked = _LAUNCHED_PROCESSES.get(name.casefold(), {})
+    active = {pid for pid, handle in tracked.items()
+              if kernel32.WaitForSingleObject(handle, 0) != 0}
+    if not hdesk:
+        return active
+    windows = [window_state(hwnd) for hwnd in enumerate_desktop_windows(hdesk)]
+    active.update(w["pid"] for w in windows if w["pid"] and w["pid"] != os.getpid())
+    if (shell_pid in tracked and
+            any(w["pid"] == shell_pid and w["class"] == "Shell_TrayWnd" for w in windows)
+            and not any(w["pid"] == shell_pid and w["visible"] and w["class"] not in
+                        _SHELL_CLASSES | {"Shell_SecondaryTrayWnd"} for w in windows)):
+        active.discard(shell_pid)
+    return active
+
+
+def release_idle(name, shell_pid, excluded):
+    """Release exited handles. Only the private shell we launched may be stopped."""
+    handles = _LAUNCHED_PROCESSES.get(name.casefold(), {})
+    results = {}
+    for pid, handle in list(handles.items()):
+        if kernel32.WaitForSingleObject(handle, 0) == 0:
+            results[pid] = 0
+        elif pid == shell_pid and pid not in excluded:
+            results[pid] = _terminate_and_wait(handle)
+        else:
+            continue
+        if results[pid] == 0:
+            kernel32.CloseHandle(handle)
+            del handles[pid]
+    if not handles:
+        _LAUNCHED_PROCESSES.pop(name.casefold(), None)
+    return results
 
 
 def terminate_pids(pids) -> dict:

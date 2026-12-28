@@ -680,7 +680,13 @@ export class VDesktopPanel {
         throw new Error(result.error?.message || result.error || '窗口未接收操作');
       }
       status.style.color = '#9ad9b2';
-      status.textContent = action === 'wechat_exit' ? '微信已退出' : '操作已发送';
+      if (action === 'launch') {
+        status.textContent = result.windowReady ? '应用窗口已就绪' :
+          '未确认新窗口 · ' + (result.stage ?? '请检查已有窗口');
+        if (!result.windowReady) status.style.color = '#f4c579';
+      } else {
+        status.textContent = action === 'wechat_exit' ? '微信已退出' : '操作已发送';
+      }
       if (action === 'close_window') {
         window.setTimeout(() => { if (this.running) void this._refreshProcessList(); }, 400);
       } else {

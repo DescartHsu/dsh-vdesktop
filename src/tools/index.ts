@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { SidecarSupervisor } from '../supervisor.js';
+import { attachEvents } from '../events.js';
 
 export interface ToolContext {
   ctx: Context;
@@ -14,22 +15,41 @@ const renderJson = (_args: any, value: any): any[] => [
 
 const OUTPUT_SPEC = { schema: { type: 'object' }, render: renderJson };
 
-function buildTools(supervisor: SidecarSupervisor) {
+function buildTools(supervisor: SidecarSupervisor, tasks: ReturnType<typeof attachEvents>) {
   return [
     ({
+      name: 'vdesk_desktop_inspect',
+      description: '只读检查 dshv-* 桌面和已有实例，包括隐藏进程、窗口 PID、HWND、最小化状态。定时任务或火绒等单实例程序启动前先查 exe。只有已核实属于本任务的唯一可见实例才可用原桌面名和 reuseOnly 复用。defaultMatch 仅提示主桌面有同名进程，不能作为单实例证据。无窗口或身份不明确时不要输入、提交或清扫旧桌面。',
+      parameters: {
+        type: 'object',
+        properties: {
+          exe: { type: 'string', description: '目标程序完整路径；仅文件名匹配不可作为复用依据' },
+          desktop: { type: 'string', description: '只检查指定 dshv- 桌面；省略时查全部虚拟桌面' },
+        },
+      },
+      output: OUTPUT_SPEC,
+      execute: async (p: any) => supervisor.call('desktop.inspect', p),
+    }),
+    ({
       name: 'vdesk_desktop_create',
-      description: '在虚拟桌面会话里创建一个隔离桌面并启动一个 GUI 应用，返回桌面句柄、PID 与顶层窗口 HWND。启动微信请保留本次主进程 PID，任务要求退出微信时使用 vdesk_wechat_exit。',
+      description: '创建虚拟桌面并启动应用。定时任务先用 vdesk_desktop_inspect 检查旧实例，确认属于本任务后可指定原 name 和 reuseOnly=true。pid 为启动器，windowPid 为实际窗口进程。windowReady=false 时查 stage 并复查实例，不重复启动或盲输。退出微信请用 vdesk_wechat_exit。定时任务结束自动检查新建桌面，仍在运行的应用会保留。',
       parameters: {
         type: 'object',
         properties: {
           name: { type: 'string', description: '桌面名，建议以 dshv- 前缀，如 dshv-e2e' },
-          exe: { type: 'string', description: '可执行文件完整路径，例如 C:\Windows\System32\notepad.exe' },
+          exe: { type: 'string', description: '可执行文件完整路径，例如 C:\\Windows\\System32\\notepad.exe' },
+          reuseOnly: { type: 'boolean', description: '只复用指定桌面的唯一可见匹配窗口，不创建桌面或启动程序' },
+          expectedPid: { type: 'integer', minimum: 1, description: '复用时核对之前查到的窗口 PID' },
+          expectedStart: { type: 'string', description: '复用时传入先前查到的 started，防止 PID 被回收复用' },
+          waitWindowMs: { type: 'integer', minimum: 0, maximum: 20000, description: '等待窗口的毫秒数，默认 5000' },
+          withShell: { type: 'boolean', description: '定时任务默认不启动资源管理器，微信除外。需要任务栏、托盘或桌面图标时设为 true' },
+          keepDesktop: { type: 'boolean', description: '定时任务要求保留新桌面时设置为 true' },
           args: { type: 'string', description: '可选命令行参数（单个字符串）' },
         },
         required: ['name', 'exe'],
       },
       output: OUTPUT_SPEC,
-      execute: async (p: any) => supervisor.call('desktop.create', p),
+      execute: (p: any, exec: any) => tasks.create(p, exec),
     }),
     ({
       name: 'vdesk_wechat_exit',
@@ -60,10 +80,10 @@ function buildTools(supervisor: SidecarSupervisor) {
     }),
     ({
       name: 'vdesk_desktop_list',
-      description: '列出当前所有 dshv-* 虚拟桌面。',
+      description: '列出当前所有 dshv-* 虚拟桌面及最近的定时任务回收检查。in_use 表示仍有进程，先用 vdesk_desktop_inspect 核实。',
       parameters: { type: 'object', properties: {} },
       output: OUTPUT_SPEC,
-      execute: async () => supervisor.call('desktop.list', {}),
+      execute: async () => tasks.list(),
     }),
     ({
       name: 'vdesk_screenshot',
@@ -140,7 +160,7 @@ function buildTools(supervisor: SidecarSupervisor) {
     }),
     ({
       name: 'vdesk_orphan_sweep',
-      description: '清理所有孤儿 dshv-* 虚拟桌面。',
+      description: '仅回收空闲 dshv-* 桌面，保留仍有程序的桌面并返回 remaining 和 killErrors。',
       parameters: { type: 'object', properties: {} },
       output: OUTPUT_SPEC,
       execute: async () => supervisor.call('desktop.sweep', {}),
@@ -217,7 +237,7 @@ export function registerTools({ ctx, supervisor }: ToolContext): void {
   if (!tools || typeof tools.register !== 'function') {
     throw new Error('ctx.tools.register unavailable');
   }
-  for (const t of buildTools(supervisor)) {
+  for (const t of buildTools(supervisor, attachEvents(ctx, supervisor))) {
     tools.register(t);
   }
 }

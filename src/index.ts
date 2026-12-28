@@ -4,7 +4,6 @@ import { SidecarSupervisor } from './supervisor.js';
 import { FrameServer } from './frameServer.js';
 import { registerTools } from './tools/index.js';
 import { attachModelGuard } from './modelGuard.js';
-import { attachEvents } from './events.js';
 import { sweepOnBoot } from './orphanSweep.js';
 import { GUIDANCE } from './guidance.js';
 
@@ -18,7 +17,6 @@ export function apply(ctx: Context, raw: Partial<VDesktopConfig> = {}): void {
   registerTools({ ctx, supervisor });
 
   attachModelGuard(ctx);
-  attachEvents(ctx);
   void sweepOnBoot(supervisor);
 
   // 窗口模式最小版（大脑 209dcfd7f617 / f63445bf56e9）：

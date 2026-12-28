@@ -11,12 +11,14 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import secrets
 import sys
 import time
 import traceback
 
 from dshv.win32 import desktop as win_desktop
 from dshv.win32 import process as win_process
+from dshv.win32 import instances
 from dshv.win32 import input_chain as ic
 from dshv.win32 import capture_dual
 from dshv.win32 import capture_dual as cap  # 大脑 0aa2669e6cd7 替换块 2A
@@ -43,6 +45,7 @@ _USER32 = ctypes.windll.user32
 
 # name -> hDesktop 句柄表（进程内）
 _SESSIONS: dict = {}
+_TASK_DESKTOPS: dict = {}
 
 # ---------------------------------------------------------------- shell 守卫
 # 大脑 0205ec96b216：withShell（vdesk 拉起自己的 explorer：壁纸/任务栏/
@@ -491,34 +494,87 @@ def _maybe_taskbar_action(hdesk, x, y, top, params):
 
 # ---------------- handlers ----------------
 
+def handle_desktop_inspect(params):
+    name = params.get("desktop")
+    exe = params.get("exe")
+    if name is not None and (not isinstance(name, str) or not name.casefold().startswith("dshv-")):
+        raise _BadParams("expected a dshv- desktop")
+    if exe is not None and (not isinstance(exe, str) or not exe.strip() or "\0" in exe):
+        raise _BadParams("invalid exe")
+    result = instances.inspect(exe, name)
+    result["desktops"] = handle_desktop_list({})["desktops"]
+    return result
+
+
+def _reuse(name, exe, params):
+    # Reuse only a specified desktop, never silently select another task's window.
+    evidence = handle_desktop_inspect(dict(desktop=name, exe=exe))
+    candidates = [(app, win) for app in evidence["instances"] if app["pathVerified"]
+                  for win in app["windows"] if not win["minimized"]]
+    result = dict(name=name, desktop=name, created=False, launched=False, reused=False,
+                  windowReady=False, stage="reuse_unavailable", **evidence)
+    if len(candidates) != 1 or len(evidence["instances"]) != 1:
+        if len(candidates) > 1 or len(evidence["instances"]) > 1:
+            result["stage"] = "reuse_ambiguous"
+        return result
+    app, win = candidates[0]
+    if (params.get("expectedPid", app["pid"]) != app["pid"] or
+            params.get("expectedStart", app["started"]) != app["started"]):
+        return dict(result, stage="instance_changed")
+    _TASK_DESKTOPS.pop(name.casefold(), None)
+    return dict(result, reused=True, stage="reused", windowReady=True,
+                pid=app["pid"], windowPid=app["pid"], hwnd=win["hwnd"])
+
+
 def handle_desktop_create(params):
     name = _require(params, "name")
     exe = _require(params, "exe")
     args = params.get("args") or []
     if isinstance(args, list):
         args = " ".join(str(a) for a in args)
-    # 大脑 0205ec96b216：探针 62760ae70b9a PASS → withShell 默认 true，
-    # vdesk 自带 explorer（壁纸/任务栏/开始菜单；表面可见性受环境限制，可点）
-    with_shell = bool(params.get("withShell", True))
-    if not isinstance(name, str) or not name or name.casefold() in ("default", "winlogon", "disconnect"):
+    if (not isinstance(name, str) or not name or "\0" in name or "\\" in name or
+            name.casefold() in ("default", "winlogon", "disconnect")):
         raise _BadParams("invalid or reserved desktop name")
+    if not isinstance(exe, str) or not exe.strip() or "\0" in exe:
+        raise _BadParams("invalid exe")
+    # Explorer can keep the desktop alive after the application is gone.
+    # Keep the interactive default and the tray for WeChat tasks.
+    tray_client = os.path.splitext(os.path.basename(exe))[0].casefold() in ("wechat", "weixin")
+    with_shell = bool(params.get("withShell", not params.get("_scheduled") or tray_client))
+    wait_ms = params.get("waitWindowMs", 5000)
+    if type(wait_ms) is not int or not 0 <= wait_ms <= 20000:
+        raise _BadParams("expected waitWindowMs between 0 and 20000")
     # CreateDesktopW opens an existing desktop too. Reuse our handle so repeated
     # creates cannot overwrite and leak the handle keeping that desktop alive.
     desktops = win_desktop.enumerate_desktops()
     name = next((n for n in desktops
                  if n.casefold() == name.casefold()), name)
+    if params.get("reuseOnly"):
+        if args:
+            raise _BadParams("reuseOnly does not launch with arguments")
+        return _reuse(name, exe, params)
+    created = name not in desktops and name not in _SESSIONS
+    if (not created and params.get("_scheduled") and not args and
+            name.casefold().startswith("dshv-") and os.path.isabs(exe)):
+        match = _reuse(name, exe, params)
+        if match["instances"] or match["unavailable"]:
+            return match
+    if not created:
+        _TASK_DESKTOPS.pop(name.casefold(), None)
     hdesk = _SESSIONS.get(name)
     if not hdesk:
         hdesk = win_desktop.create_desktop(name)
         _SESSIONS[name] = hdesk
-    win_desktop.set_thread_desktop(hdesk)
     try:
+        win_desktop.set_thread_desktop(hdesk)
         info = win_process.create_process_on_desktop(
-            name, exe, args=args, wait_window_ms=5000)
+            name, exe, args=args, wait_window_ms=wait_ms)
     except Exception:
-        if name not in desktops:
-            handle_desktop_close({"name": name})
+        if created:
+            handle_desktop_close({"name": name}, idle_only=True)
         raise
+    if not info.get("windowReady") and wait_ms:
+        instances.describe(name, exe, info)
     shell_pid = None
     shell_ready = False
     shell_err = None
@@ -550,7 +606,13 @@ def handle_desktop_create(params):
         cap.start_session_heartbeat(name, hdesk)
     except Exception:
         pass
-    return {"name": name, "hDesktop": int(hdesk),
+    if created and params.get("_scheduled") and name.casefold().startswith("dshv-"):
+        token = secrets.token_hex(16)
+        _TASK_DESKTOPS[name.casefold()] = (token, shell_pid)
+        info["cleanupToken"] = token
+    info.pop("title", None)
+    return {**info, "name": name, "hDesktop": int(hdesk),
+            "created": created, "launched": True, "reused": False,
             "pid": info.get("pid"), "hwnd": info.get("hwnd"),
             "windowReady": info.get("windowReady"),
             "withShell": with_shell, "shellPid": shell_pid,
@@ -558,7 +620,16 @@ def handle_desktop_create(params):
             "primaryShellPids": sorted(_PRIMARY_SHELL_PIDS or set())}
 
 
-def handle_desktop_close(params):
+def handle_task_finish(params):
+    name = _require(params, "name")
+    owner = _TASK_DESKTOPS.get(name.casefold())
+    if not owner or owner[0] != params.get("token"):
+        return {"name": name, "stage": "not_owned", "closed": False}
+    _TASK_DESKTOPS.pop(name.casefold())
+    return handle_desktop_close({"name": name}, idle_only=True, shell_pid=owner[1])
+
+
+def handle_desktop_close(params, *, idle_only=False, shell_pid=None):
     name = params.get("name") or params.get("desktop")
     if not isinstance(name, str) or not name:
         raise _BadParams("missing required param: name or desktop")
@@ -569,6 +640,15 @@ def handle_desktop_close(params):
     if not name.startswith("dshv-") and name not in _SESSIONS:
         raise _BadParams("desktop is not managed by this plugin")
 
+    if idle_only:
+        # Never call the destructive close path for automatic cleanup. Keep
+        # hidden tray clients, windowless jobs and Explorer folder windows.
+        busy = (win_process.busy_pids(name, _SESSIONS[name], shell_pid)
+                if name in _SESSIONS else win_process.remaining_pids(name))
+        if busy:
+            return dict(name=name, closed=False, remaining=True, stage="in_use",
+                        activePids=sorted(busy), errors=["desktop still in use"])
+    _TASK_DESKTOPS.pop(name.casefold(), None)
     errors = []
     # Detach the RPC thread before closing HDESK. Default's processes are never
     # termination targets, including applications with windows on both desktops.
@@ -586,21 +666,29 @@ def handle_desktop_close(params):
             raise RuntimeError("cannot open desktop for cleanup: " + name)
         _SESSIONS[name] = h
 
-    terminated = win_process.terminate_launched(name, excluded)
+    terminated = {}
     vdesk_shell = set()
-    if h:
+    if not idle_only:
+        terminated = win_process.terminate_launched(name, excluded)
+    if h and not idle_only:
         vdesk_shell = _shell_pids_on_desktop(h) - excluded
         pids = (win_process.killable_pids(h) | vdesk_shell) - excluded
         terminated.update(win_process.terminate_pids(pids))
     remaining_threads = heartbeat_threads + cap.stop_session_workers(name)
     # A timed-out launch may finish while its worker is being joined.
-    terminated.update(win_process.terminate_launched(name, excluded))
+    if idle_only:
+        if not remaining_threads and not win_process.busy_pids(name, h, shell_pid):
+            terminated.update(win_process.release_idle(name, shell_pid, excluded))
+        else:
+            errors.append("desktop became busy during cleanup")
+    else:
+        terminated.update(win_process.terminate_launched(name, excluded))
     failed_pids = sorted(pid for pid, result in terminated.items() if result is None)
     if failed_pids:
         errors.append("processes did not exit: " + str(failed_pids))
     if remaining_threads:
         errors.append("desktop threads still running: " + ", ".join(remaining_threads))
-    if h and not remaining_threads:
+    if h and not remaining_threads and not (idle_only and errors):
         # Python join can return just before Windows finishes detaching the
         # native thread. Retry ERROR_BUSY without losing the handle.
         deadline = time.monotonic() + 2.0
@@ -621,6 +709,8 @@ def handle_desktop_close(params):
     if remaining:
         errors.append("desktop still exists; another process or desktop handle is keeping it alive")
     return {"closed": not remaining and not errors, "name": name,
+            "stage": "remaining" if remaining or errors else "closed",
+            "activePids": sorted(win_process.remaining_pids(name)) if remaining else [],
             "remaining": remaining, "errors": errors,
             "switchedBackToDefault": True,
             "killedShellPids": sorted(pid for pid in vdesk_shell if terminated.get(pid) == 0),
@@ -632,7 +722,7 @@ def handle_desktop_list(params):
     names = []
     try:
         for n in win_desktop.enumerate_desktops():
-            if isinstance(n, str) and n.startswith("dshv-"):
+            if isinstance(n, str) and n.casefold().startswith("dshv-"):
                 names.append(n)
     except Exception as e:
         raise RuntimeError("enumerate_desktops failed: " + str(e))
@@ -1109,7 +1199,7 @@ def handle_desktop_sweep(params):
         if not name.startswith("dshv-"):
             continue
         try:
-            result = handle_desktop_close({"name": name})
+            result = handle_desktop_close({"name": name}, idle_only=True)
             if result["closed"]:
                 swept.append(name)
             else:
@@ -1601,16 +1691,15 @@ def handle_desktop_close_window(params):
         return {"ok": False, "error": repr(e)}
 
 def _exec_desktop_launch(hdesk, params):
-    """M7#6 L18: launch 在 worker 线程内执行，且不等待窗口（cmd 等控制台程序"""
-    """在含 conhost 的 vdesk 上 EnumDesktopWindows 会阻塞 >5s，触发 RPC 全链路超时）。"""
+    """Probe the launcher and children within the panel's request budget."""
     name = params.get("desktop") or params.get("name")
     exe = params.get("exe")
     args = params.get("args") or ""
     if isinstance(args, list):
         args = " ".join(str(a) for a in args)
-    res = win_process.create_process_on_desktop(name, exe, args=args, wait_window_ms=0)
+    res = win_process.create_process_on_desktop(name, exe, args=args, wait_window_ms=3000)
+    instances.describe(name, exe, res)
     res["desktop"] = name
-    res["windowReady"] = False
     return res
 
 
@@ -1622,13 +1711,16 @@ def handle_desktop_launch(params):
     _require(params, "exe")
     hdesk = _open_or_get(name)
     try:
-        return cap._input_via_worker(name, hdesk, _exec_desktop_launch, params, timeout_s=5.0)
+        _TASK_DESKTOPS.pop(name.casefold(), None)
+        return cap._input_via_worker(name, hdesk, _exec_desktop_launch, params, timeout_s=8.0)
     except TimeoutError:
         return {"ok": False, "error": "launch timeout"}
     except Exception as e:
         return {"ok": False, "error": repr(e)}
 _HANDLERS = {
     "desktop.create": handle_desktop_create,
+    "desktop.inspect": handle_desktop_inspect,
+    "desktop.task_finish": handle_task_finish,
     "desktop.close": handle_desktop_close,
     "desktop.list": handle_desktop_list,
     "desktop.sweep": handle_desktop_sweep,
@@ -1665,6 +1757,10 @@ def dispatch(req):
         return ok(id, fn(params))
     except _BadParams as e:
         return err(id, E_INVALID_PARAMS, str(e))
+    except win_desktop.DesktopError as e:
+        reason = {2: "executable_not_found", 3: "path_not_found", 5: "access_denied",
+                  193: "invalid_executable", 740: "elevation_required"}.get(e.winerror, "launch_failed")
+        return err(id, E_INTERNAL, f"{reason} (winerror={e.winerror})")
     except Exception as e:
         return err(id, E_INTERNAL, str(e), traceback.format_exc())
 
@@ -1675,6 +1771,9 @@ def serve() -> int:
     # 进程启动时主线程仍在主桌面；首次 RPC 后主线程可能 attach 到 vdesk，
     # 届时 EnumWindows 枚举到的将是 vdesk 的窗，基线会污染。
     # 值经 create/close 响应回传（stdout 是 RPC 通道，不另打日志防污染）。
+    # Node pipes are always UTF-8, regardless of the Windows ANSI code page.
+    sys.stdin.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8")
     dpi.enable_dpi_awareness()
     _capture_primary_shell_pids()
     for line in sys.stdin:
