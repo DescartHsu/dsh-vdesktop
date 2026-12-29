@@ -56,7 +56,7 @@ function buildTools(supervisor: SidecarSupervisor, tasks: ReturnType<typeof atta
     }),
     ({
       name: 'vdesk_wechat_exit',
-      description: '正常退出本次虚拟桌面微信。核对主进程、关联进程和托盘（含折叠图标），必要时尝试微信主菜单，退出后复查进程。仅 exited=true 可报告成功。失败时报告 stage、attempts、receiver、registeredIcons、mainMenu、exitClicked、remainingPids。若 menu_not_opened 且 mainMenu=not_visible，可先在同一虚拟桌面还原本次微信主窗口再重试一次。图标不唯一或弹窗待核实时停止，不得退出登录、强杀或关闭桌面代替。',
+      description: '正常退出本次虚拟桌面微信。核对主进程、关联进程和托盘（含折叠图标），必要时尝试微信主菜单，退出后复查进程。仅 exited=true 可报告成功。失败时在回复末尾原样附上 version、stage、attempts、receiver、registeredIcons、customMenu、mainMenu、menuSource、menuReason、trayMenuReason、exitClicked。若 menu_not_opened 且 mainMenu=not_visible，可先在同一虚拟桌面还原本次微信主窗口再重试一次。图标不唯一或弹窗待核实时停止，不得退出登录、强杀或关闭桌面代替。',
       parameters: {
         type: 'object',
         properties: {
@@ -83,7 +83,7 @@ function buildTools(supervisor: SidecarSupervisor, tasks: ReturnType<typeof atta
     }),
     ({
       name: 'vdesk_desktop_list',
-      description: '列出当前所有 dshv-* 虚拟桌面及最近的定时任务回收检查。in_use 表示仍有进程，先用 vdesk_desktop_inspect 核实。',
+      description: '列出当前所有 dshv-* 虚拟桌面及最近的定时任务回收检查。lastWechatExit 是插件本次运行期间最近一次虚拟微信退出记录（含 UTC 时间），排查时可直接读取，无需重新运行任务。in_use 表示仍有进程，先用 vdesk_desktop_inspect 核实。',
       parameters: { type: 'object', properties: {} },
       output: OUTPUT_SPEC,
       execute: async () => tasks.list(),

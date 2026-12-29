@@ -6,7 +6,7 @@ import subprocess
 import time
 from contextlib import ExitStack
 
-from . import dpi, input_chain, instances, menu_ocr, popup_access, process, wechat_nav, wechat_tray as tray
+from . import dpi, input_chain, instances, menu_ocr, popup_access, process, wechat_glyphs, wechat_nav, wechat_tray as tray
 
 _user = c.windll.user32
 _kernel = c.windll.kernel32
@@ -69,38 +69,108 @@ def _target(items, confirmation=False, *, full=False):
 
 
 _MENU_CONTEXT = {"打开微信", "显示微信", "锁定", "锁定微信", "关闭声音", "设置", "意见反馈",
-                 "帮助与反馈", "迁移与备份", "聊天记录管理", "openwechat", "lock", "settings"}
+                 "帮助与反馈", "迁移与备份", "聊天记录管理", "openwechat", "lock", "settings", "静音", "打开主面板",
+                 "打开声音", "开启声音", "关闭通知", "开启通知", "锁定电脑微信", "锁定电脑版微信",
+                 "进入微信", "消息免打扰", "关闭消息声音", "关闭消息通知", "打开weixin", "打开wechat"}
 
 
-def _read_menu(hwnd, rect, *, full=False, custom=False):
+def _menu_label(text):
+    # Only strip a separate keyboard accelerator, never arbitrary suffix text.
+    text = re.sub(r"\t(?:ctrl|alt|shift)(?:\+(?:ctrl|alt|shift))*\+[a-z]$", "", text, flags=re.I)
+    return _label(re.sub(r"(?:\(&[A-Za-z]\)|（&[A-Za-z]）)$", "", text.strip()))
+
+
+def _visual_rows(lines):
+    for line in lines:
+        if not line:
+            continue
+        x, y = min(w[1] for w in line), min(w[2] for w in line)
+        yield ("".join(w[0] for w in line), x, y, max(w[1]+w[3] for w in line)-x,
+               max(w[2]+w[4] for w in line)-y)
+
+
+def _read_menu(hwnd, rect, *, full=False, custom=False, details=None, allow_glyphs=True):
+    if details is None:
+        details = {}
+
+    def stop(reason):
+        details["menuReason"] = reason
+        return None
+
     try:
         items = popup_access.read_popup(hwnd)
     except (RuntimeError, OSError):
         items = []
-    # Exclude the popup's own accessible name. Never override disabled items.
-    if any(_label(item[0]) in _EXIT | _SHORT for item in items[1:]):
-        if custom and not any(_label(row[0]) in _MENU_CONTEXT for row in items[1:]):
-            return None
-        return _target(items[1:], full=full or custom)
+    # The root's name is not an actionable item. If a target is disabled or
+    # ambiguous, image recognition must never override it.
+    rows = [(_menu_label(s), x, y, w, h, ok) for s, x, y, w, h, ok in items[1:]]
+    context = any(row[0] in _MENU_CONTEXT for row in rows)
+    details.update(menuSource="accessibility", menuContext=context)
+    actions = [row for row in rows if row[0] in _EXIT | _SHORT]
+    if actions:
+        if len(actions) != 1:
+            return stop("ambiguous")
+        if not actions[0][-1]:
+            return stop("disabled")
+        if custom and not context:
+            return stop("context_missing")
+        point = _target(actions, full=full or custom)
+        if not point:
+            return stop("label_incomplete")
+        if items != popup_access.read_popup(hwnd):
+            return stop("frame_changed")
+        return point
+
     left, top, right, bottom = rect
-    width, height = right - left, bottom - top
+    width, height = right-left, bottom-top
+    details["menuSource"] = "ocr"
     raw = menu_ocr.pixels(hwnd, width, height)
-    lines = menu_ocr.recognize(raw, width, height)
-    # Custom Qt menus sometimes expose no accessible children. OCR must read
-    # the full app name, never a possibly truncated "退出登录" prefix.
-    if custom and not any(_label("".join(w[0] for w in line)) in _MENU_CONTEXT for line in lines):
-        return None
-    matches = []
-    for line in lines:
-        if not line or _label("".join(word[0] for word in line)) not in _EXIT:
-            continue
-        x = min(w[1] for w in line)
-        y = min(w[2] for w in line)
-        matches.append((left + int((x + max(w[1]+w[3] for w in line))/2),
-                        top + int((y + max(w[2]+w[4] for w in line))/2)))
-    if len(matches) == 1 and raw == menu_ocr.pixels(hwnd, width, height):
-        return matches[0]
-    return None
+    try:
+        visual = list(_visual_rows(menu_ocr.recognize(raw, width, height)))
+    except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+        details["ocrUnavailable"] = True
+        visual = []
+    context |= any(_label(row[0]) in _MENU_CONTEXT for row in visual)
+    targets = [v for v in visual if _label(v[0]) in _EXIT]
+    if allow_glyphs and (not targets or (custom and not context)):
+        glyphs = wechat_glyphs.recognize(raw, width, height)
+        context |= any(label in _MENU_CONTEXT for label, *_ in glyphs)
+        exact = [row for row in glyphs if row[0] in _EXIT]
+        if len(exact) > 1:
+            return stop("ambiguous")
+        if exact:
+            # A conflicting logout/longer action on this row must win over
+            # the template result. Partial OCR alone is never sufficient.
+            _, x, y, w, h = exact[0]
+            for label, _, sy, _, sh in visual:
+                if abs(sy+sh/2-y-h/2) < h*.7:
+                    value = _label(label)
+                    if ("登录" in value or "账号" in value or "帐号" in value
+                            or (value.startswith("退出") and len(value) >= 4 and value not in _EXIT)):
+                        return stop("conflicting_text")
+            if targets and abs(targets[0][2]-y) > h/2:
+                return stop("ambiguous")
+            if not targets:
+                targets = exact
+                details["menuSource"] = "glyphs"
+    details["menuContext"] = context
+    if len(targets) > 1:
+        return stop("ambiguous")
+    if targets and details["menuSource"] == "ocr":
+        _, x, y, w, h = targets[0]
+        # Do not accept the prefix of an OCR line split into several pieces.
+        for label, sx, sy, sw, sh in visual:
+            if (_label(label) not in _EXIT and abs(sy+sh/2-y-h/2) < h*.55
+                    and sx+sw > x and sx < x+w+h):
+                return stop("conflicting_text")
+    if custom and not context:
+        return stop("context_missing")
+    if not targets:
+        return stop("ocr_unavailable" if details.get("ocrUnavailable") else "label_missing")
+    _, x, y, w, h = targets[0]
+    if raw != menu_ocr.pixels(hwnd, width, height):
+        return stop("frame_changed")
+    return left+int(x+w/2), top+int(y+h/2)
 
 
 def _visible(windows):
@@ -342,6 +412,27 @@ def _open_menu(hdesk, default, owners, windows, selected, deadline, details):
     return None, None
 
 
+def _dismiss_tray(hdesk, default, owners, owner, windows, menu, deadline, details):
+    # Only dismiss our own verified tray menu. No global keys or actions on
+    # unknown windows, changed menus, warnings or disabled/ambiguous items.
+    if (isinstance(default, _PrimaryExit) or not details.get("menuContext")
+            or details.get("menuReason") not in {"label_missing", "ocr_unavailable", "label_incomplete"}
+            or details["attempts"][-1] == "main_menu" or time.monotonic()+3 >= deadline
+            or not _safe(hdesk, default, owners, deadline)):
+        return False
+    hwnd, rect = menu
+    current = {h: w for p in owners for h, w in _windows(hdesk, p).items()}
+    if (_visible(current) != _visible(windows) | {hwnd} or current[hwnd]["pid"] != owner
+            or not _standard_menu(current[hwnd]["class"]) or process.window_info(hwnd)["rect"] != rect):
+        return False
+    if not input_chain.key_chain("escape", hwnd_top=hwnd, order=["postmessage"])["landed"]:
+        return False
+    until = min(deadline, time.monotonic()+.6)
+    while _user.IsWindowVisible(hwnd) and time.monotonic() < until:
+        time.sleep(.05)
+    return not _user.IsWindowVisible(hwnd) and _safe(hdesk, default, owners, deadline)
+
+
 def _exit(hdesk, default, pid, handle, deadline):
     if _image(handle) not in _CLIENTS:
         return dict(ok=False, exited=False, pid=pid, stage="not_wechat")
@@ -381,16 +472,39 @@ def _attempt(hdesk, default, pid, owners, deadline):
         if details.get("postFailed"):
             return result("tray_post_failed")
         return result("menu_not_opened" if found or details["attempts"] else "tray_missing")
-    details["menuPid"] = owner
-    time.sleep(.2)
-    try:
-        point = _read_menu(*menu, full=isinstance(default, _PrimaryExit) or details["attempts"][-1] == "main_menu",
-                           custom=details.get("customMenu", False))
-    except (RuntimeError, OSError, subprocess.TimeoutExpired):
-        return result("exit_item_not_verified")
+
+    def read():
+        details["menuPid"] = owner
+        time.sleep(.2)
+        if not _safe(hdesk, default, owners, deadline):
+            details["menuReason"] = "instance_changed"
+            return None
+        try:
+            return _read_menu(*menu, full=True,
+                              custom=details.get("customMenu", False), details=details,
+                              allow_glyphs=not isinstance(default, _PrimaryExit))
+        except (RuntimeError, OSError, subprocess.TimeoutExpired):
+            details["menuReason"] = "read_failed"
+            return None
+
+    point = read()
+    if not point and _dismiss_tray(hdesk, default, owners, owner, windows, menu, deadline, details):
+        details["trayMenuReason"] = details.pop("menuReason")
+        fresh = {h: w for p in owners for h, w in _windows(hdesk, p).items()}
+        if _visible(fresh) != _visible(windows):
+            return result("unexpected_popup")
+        owner, menu = _open_menu(hdesk, default, owners, fresh, None, deadline, details)
+        if details.get("unexpectedPopup"):
+            return result("unexpected_popup")
+        if menu:
+            point = read()
+        else:
+            details["menuReason"] = "main_menu_unavailable"
     if not point:
         return result("exit_item_not_verified")
     before = _visible({h: w for p in owners for h, w in _windows(hdesk, p).items()})
+    if before - _visible(windows) - {menu[0]}:
+        return result("unexpected_popup")
     if not _safe(hdesk, default, owners, deadline) or not _click(
             hdesk, owner, owners[owner], menu, point, deadline):
         return result("menu_changed")

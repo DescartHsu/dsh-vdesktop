@@ -44,7 +44,7 @@ if mode in ("main", "enter", "qr"):
         button.clicked.connect(lambda: state.with_suffix(".entered").touch())
         app.setQuitOnLastWindowClosed(True)
     main.show()
-elif mode in ("wx", "wx_pair", "wx_id", "wx_visual", "wx_custom"):
+elif mode in ("wx", "wx_pair", "wx_id", "wx_visual", "wx_custom", "wx_retry"):
     # A distinct hidden receiver that understands only the legacy right-up event.
     import ctypes as c
     from ctypes import wintypes as wt
@@ -54,6 +54,18 @@ elif mode in ("wx", "wx_pair", "wx_id", "wx_visual", "wx_custom"):
     user.DefWindowProcW.restype = c.c_ssize_t
 
     pressed = False
+    if mode == "wx_retry":
+        main = QWidget()
+        main.setWindowTitle("微信")
+        main.setGeometry(100, 100, 850, 590)
+        button = QPushButton("菜单", main)
+        button.setGeometry(10, 510, 80, 40)
+        button.clicked.connect(lambda: menu.popup(QPoint(200, 200)))
+        main.show()
+        partial = QMenu()
+        partial.addAction("打开微信")
+        partial.addAction("锁定")
+        partial.addAction("退出登录", lambda: state.with_suffix(".logout").touch())
     if mode == "wx_visual":
         from PyQt5.QtGui import QPainter, QColor
         class Nav(QWidget):
@@ -89,7 +101,9 @@ elif mode in ("wx", "wx_pair", "wx_id", "wx_visual", "wx_custom"):
     def callback(h, msg, wp, lp):
         global pressed
         if msg == 0x8000 + 101:
-            if mode == "wx_custom" and lp == 0x7b:
+            if mode == "wx_retry" and lp == 0x7b:
+                partial.popup(QPoint(350, 320))
+            elif mode == "wx_custom" and lp == 0x7b:
                 custom.show()
             elif ((mode == "wx" and lp == 0x0205) or (mode == "wx_pair" and pressed and lp == 0x0205)
                   or (mode == "wx_id" and lp == (1 << 16 | 0x007b))):

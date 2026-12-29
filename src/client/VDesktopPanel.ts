@@ -666,6 +666,17 @@ export class VDesktopPanel {
       });
       const result = await response.json();
       if (action === 'wechat_exit' && result.exited !== true) {
+        const menuReasons: Record<string, string> = {
+          disabled: '退出项当前不可用',
+          ambiguous: '有多个退出选项，已停止',
+          label_missing: '未读到完整的「退出微信」',
+          label_incomplete: '退出项文字不完整，已停止',
+          context_missing: '无法确认这是微信菜单',
+          conflicting_text: '菜单文字识别结果不一致',
+          frame_changed: '微信菜单发生变化，请重新检查',
+          ocr_unavailable: '本机文字识别不可用，请检查 Windows 语言包',
+          main_menu_unavailable: '请还原虚拟微信主窗口后重试',
+        };
         const reasons: Record<string, string> = {
           confirmation_required: '请核对微信弹窗',
           still_running: '微信仍在运行',
@@ -674,7 +685,7 @@ export class VDesktopPanel {
             : '未打开微信菜单，请在微信主窗口左下角的菜单中选择「退出微信」',
           unexpected_popup: '出现其他微信窗口，请核对弹窗后重试',
           tray_post_failed: '微信托盘未接收右键请求，请检查微信窗口',
-          exit_item_not_verified: '未识别到安全的退出选项',
+          exit_item_not_verified: menuReasons[result.menuReason] ?? '未识别到安全的退出选项',
           tray_missing_or_ambiguous: '无法确定微信托盘图标',
           tray_missing: '未找到微信托盘图标或可用的主菜单',
           tray_ambiguous: '找到多个微信托盘图标，未执行退出',

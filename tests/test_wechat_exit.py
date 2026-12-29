@@ -55,6 +55,90 @@ class WeChatExitTests(unittest.TestCase):
             capture.side_effect = [b"a", b"b"]
             self.assertIsNone(wx._read_menu(1, rect))
 
+    def test_accessibility_only_accepts_full_stable_enabled_wechat_actions(self):
+        with patch.object(wx.popup_access, "read_popup") as read, patch.object(wx.menu_ocr, "pixels") as pixels:
+            rect = [0, 0, 200, 200]
+            for label in ("退出微信(&X)", "退出微信\tCtrl+Q", "Exit WeChat"):
+                read.return_value = items("微信", "打开微信", label)
+                self.assertEqual(wx._read_menu(8, rect, full=True), (60, 70))
+            for label in ("退出", "退出微信"):
+                read.return_value = items("微信", "打开微信") + [(label, 10, 70, 90, 20, False)]
+                self.assertIsNone(wx._read_menu(8, rect, full=True))
+            read.side_effect = [items("微信", "退出微信"), items("微信", "退出登录")]
+            details = {}
+            self.assertIsNone(wx._read_menu(8, rect, full=True, details=details))
+            self.assertEqual(details["menuReason"], "frame_changed")
+            pixels.assert_not_called()
+
+    def test_menu_ocr_rejects_conflicting_or_duplicate_rows_and_split_suffixes(self):
+        rect = [50, 50, 250, 200]
+        glyph = ("退出微信", 10, 20, 48, 12)
+        with patch.object(wx.popup_access, "read_popup", return_value=[]), \
+             patch.object(wx.menu_ocr, "pixels", return_value=b"sample"), \
+             patch.object(wx.menu_ocr, "recognize") as read, \
+             patch.object(wx.wechat_glyphs, "recognize", return_value=[glyph]) as shapes:
+            read.return_value = [[("退出登录", 10, 20, 48, 12)]]
+            self.assertIsNone(wx._read_menu(1, rect))
+            read.return_value = [[glyph], [("并重启", 60, 20, 36, 12)]]
+            self.assertIsNone(wx._read_menu(1, rect))
+            read.return_value = [[glyph], [glyph]]
+            self.assertIsNone(wx._read_menu(1, rect))
+            read.return_value = []
+            shapes.return_value = [glyph, glyph]
+            self.assertIsNone(wx._read_menu(1, rect))
+            shapes.return_value = [glyph]
+            self.assertIsNone(wx._read_menu(1, rect, allow_glyphs=False))
+            self.assertIsNone(wx._read_menu(1, rect, custom=True))
+
+    def test_glyph_match_requires_all_characters_and_stable_menu(self):
+        with patch.object(wx.popup_access, "read_popup", return_value=[]), \
+             patch.object(wx.menu_ocr, "pixels", side_effect=[b"first", b"second"]), \
+             patch.object(wx.menu_ocr, "recognize", side_effect=RuntimeError("ocr unavailable")), \
+             patch.object(wx.wechat_glyphs, "recognize", return_value=[("退出微信", 10, 20, 48, 12)]):
+            details = {}
+            self.assertIsNone(wx._read_menu(1, [0, 0, 160, 200], details=details))
+            self.assertTrue(details["ocrUnavailable"])
+            self.assertEqual(details["menuReason"], "frame_changed")
+
+    def test_local_glyph_match_refuses_logout_or_longer_sentences(self):
+        import ctypes as c
+        g = wx.wechat_glyphs
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts") as key:
+            if not any("simsun" in winreg.EnumValue(key, i)[0].lower() for i in range(winreg.QueryInfoKey(key)[1])):
+                self.skipTest("SimSun unavailable")
+        dc, bmp, bits = g.cap._create_dib(220, 100)
+        font = g._gdi.CreateFontW(-12, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 3, 0, "SimSun")
+        old = g.cap.gdi32.SelectObject(dc, font)
+        try:
+            c.memset(bits, 255, 220*100*4)
+            for i, label in enumerate(("退出登录", "退出微信并重启", "退出微信   并重启", "退出微信")):
+                self.assertTrue(g._gdi.TextOutW(dc, 15, 5+23*i, label, len(label)))
+            g.cap.gdi32.GdiFlush()
+            raw = c.string_at(bits, 220*100*4)
+            matches = g.recognize(raw, 220, 100)
+            self.assertEqual([m[0] for m in matches], ["退出微信"])
+            self.assertGreaterEqual(matches[0][2], 74)
+        finally:
+            g.cap.gdi32.SelectObject(dc, old)
+            g.cap.gdi32.DeleteObject(font)
+            g.cap.gdi32.DeleteDC(dc)
+            g.cap.gdi32.DeleteObject(bmp)
+
+    def test_recent_diagnostic_does_not_store_raw_content(self):
+        value = dict(stage="exit_item_not_verified", menuReason="label_missing", menuSource="ocr",
+                     exited=False, attempts=["tray_context"], error="private", pid=22, title="private")
+        with patch.object(rpc, "_LAST_WECHAT_EXIT", None), patch.object(rpc, "_open_or_get", return_value=2), \
+             patch.object(rpc, "_ensure_default_desktop_handle", return_value=1), \
+             patch.object(rpc.cap, "_input_via_worker", return_value=value), \
+             patch.object(rpc.win_desktop, "enumerate_desktops", return_value=[]):
+            rpc.handle_wechat_exit({"desktop": "dshv-private", "pid": 22})
+            last = rpc.handle_desktop_list({})["lastWechatExit"]
+            self.assertNotIn("private", str(last))
+            self.assertNotIn("pid", last)
+            self.assertEqual(last["menuReason"], "label_missing")
+            self.assertEqual(last["version"], rpc.__version__)
+
     def test_main_desktop_process_rejected(self):
         with patch.object(wx, "_image", return_value="weixin.exe"), \
              patch.object(process, "desktop_processes", return_value={17}), \
@@ -230,6 +314,23 @@ class WeChatExitTests(unittest.TestCase):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
                 self.check_tray(Path(folder), mode, "exited")
 
+    @unittest.skipUnless(importlib.util.find_spec("PyQt5"), "optional PyQt5 fixture")
+    def test_recover_missing_exit_by_using_main_menu(self):
+        with tempfile.TemporaryDirectory() as folder:
+            result = self.check_tray(Path(folder), "wx_retry", "exited")
+            self.assertEqual(result["attempts"], ["tray_context", "main_menu"])
+            self.assertEqual(result["trayMenuReason"], "label_missing")
+
+    @unittest.skipUnless(importlib.util.find_spec("PyQt5"), "optional PyQt5 fixture")
+    def test_recover_missing_chinese_character_in_custom_popup(self):
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(wx.popup_access, "read_popup", return_value=[]), \
+             patch.object(wx.menu_ocr, "recognize", return_value=[
+                 [("打开信", 65, 17, 46, 12)], [("退出登录", 65, 97, 46, 12)],
+                 [("退出信", 65, 137, 46, 12)]]):
+            result = self.check_tray(Path(folder), "wx_custom", "exited")
+            self.assertEqual(result["menuSource"], "glyphs")
+
     def check_tray(self, folder, mode, stage):
         rpc._capture_primary_shell_pids()
         name = "dshv-test-" + uuid.uuid4().hex
@@ -271,5 +372,6 @@ class WeChatExitTests(unittest.TestCase):
             self.assertFalse(state.with_suffix(".logout").exists())
             handle = process._LAUNCHED_PROCESSES[name][child["pid"]]
             self.assertEqual(process.kernel32.WaitForSingleObject(handle, 0) == 0, result["exited"])
+            return result
         finally:
             self.assertTrue(rpc.handle_desktop_close(dict(name=name))["closed"])

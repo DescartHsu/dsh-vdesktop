@@ -16,6 +16,7 @@ import sys
 import time
 import traceback
 
+from dshv import __version__
 from dshv.win32 import desktop as win_desktop
 from dshv.win32 import process as win_process
 from dshv.win32 import instances
@@ -46,6 +47,12 @@ _USER32 = ctypes.windll.user32
 # name -> hDesktop 句柄表（进程内）
 _SESSIONS: dict = {}
 _TASK_DESKTOPS: dict = {}
+# Keep just the latest virtual exit diagnosis in memory. Never include window
+# titles, screenshots, raw OCR, exception messages or desktop names.
+_LAST_WECHAT_EXIT = None
+_EXIT_FIELDS = ("stage", "attempts", "receiver", "registeredIcons", "customMenu", "mainMenu",
+                "menuReason", "trayMenuReason", "menuSource", "menuContext", "ocrUnavailable",
+                "exitClicked", "exited")
 
 # ---------------------------------------------------------------- shell 守卫
 # 大脑 0205ec96b216：withShell（vdesk 拉起自己的 explorer：壁纸/任务栏/
@@ -729,7 +736,10 @@ def handle_desktop_list(params):
                 names.append(n)
     except Exception as e:
         raise RuntimeError("enumerate_desktops failed: " + str(e))
-    return {"desktops": names, "count": len(names)}
+    result = {"desktops": names, "count": len(names)}
+    if _LAST_WECHAT_EXIT:
+        result["lastWechatExit"] = _LAST_WECHAT_EXIT.copy()
+    return result
 
 
 def handle_capture_shot(params):
@@ -1664,6 +1674,7 @@ def _exec_desktop_close_window(hdesk, params):
 
 
 def handle_wechat_exit(params):
+    global _LAST_WECHAT_EXIT
     from dshv.win32 import wechat_exit
     name = _require(params, "desktop")
     pid = _require(params, "pid")
@@ -1674,11 +1685,15 @@ def handle_wechat_exit(params):
     hdesk = _open_or_get(name)
     args = dict(pid=pid, default=_ensure_default_desktop_handle(), deadline=time.monotonic()+18)
     try:
-        return cap._input_via_worker(name, hdesk, wechat_exit.run, args, timeout_s=20)
+        result = cap._input_via_worker(name, hdesk, wechat_exit.run, args, timeout_s=20)
     except TimeoutError:
-        return dict(ok=False, exited=False, pid=pid, stage="timeout")
+        result = dict(ok=False, exited=False, pid=pid, stage="timeout")
     except Exception as e:
-        return dict(ok=False, exited=False, pid=pid, stage="inspection_failed", error=str(e))
+        result = dict(ok=False, exited=False, pid=pid, stage="inspection_failed", error=str(e))
+    _LAST_WECHAT_EXIT = {key: result[key] for key in _EXIT_FIELDS if key in result}
+    _LAST_WECHAT_EXIT.update(version=__version__, at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    result["version"] = __version__
+    return result
 
 
 def handle_desktop_close_window(params):
