@@ -89,6 +89,62 @@ class SwitchTests(unittest.TestCase):
         self.create.assert_not_called()
         self.launch.assert_not_called()
 
+    def test_schedule_records_only_safe_primary_diagnostics_and_stops_on_unverified_notice(self):
+        self.worker.return_value = dict(stage="primary_notice_unverified", title="private", pid=22)
+        result = self.switch.start(self.req)
+        self.assertEqual(result["stage"], "primary_notice_unverified")
+        self.assertFalse(result["created"])
+        self.create.assert_not_called()
+        with patch.object(rpc, "_SWITCH", self.switch), patch.object(desktop, "enumerate_desktops", return_value=[]):
+            last = rpc.handle_desktop_list({})["lastPrimaryExit"]
+        self.assertEqual(last["source"], "schedule")
+        self.assertEqual(last["version"], rpc.__version__)
+        self.assertEqual(last["stage"], result["stage"])
+        self.assertNotIn("private", str(last))
+        self.assertNotIn("pid", last)
+        self.assertNotIn("token", last)
+
+    def test_no_launch_after_login_close_unconfirmed_or_another_client_appears(self):
+        self.worker.return_value = dict(stage="primary_login_still_running")
+        self.assertEqual(self.switch.start(self.req)["stage"], "primary_login_still_running")
+        self.clients.side_effect = [{22}, {23}]
+        self.worker.return_value = dict(exited=True, method="signed_out_notice")
+        self.assertEqual(self.switch.start(self.req)["stage"], "primary_changed")
+        self.create.assert_not_called()
+        self.launch.assert_not_called()
+
+    def test_primary_login_checks_focus_tray_and_pid_again_before_click(self):
+        self.mock(sw, "_login", side_effect=lambda h, w: h == 1)
+        self.mock(sw, "_notice", return_value=(None, (2, [0, 0, 200, 100]), (20, 20)))
+        windows = {1: {}, 2: {}}
+        self.mock(sw.wx, "_windows", return_value=windows)
+        self.mock(sw, "_visible", return_value=windows)
+        foreground = self.mock(sw, "_foreground")
+        targets = self.mock(sw.wx, "_select")
+        click = self.mock(sw.wx, "_click")
+        post = self.mock(process.user32, "PostMessageW")
+        for busy, tray, same in ((True, [], True), (False, [1], True), (False, [], False)):
+            foreground.return_value, targets.return_value = busy, tray
+            result = sw._exit_login(9, 22, 42, windows, lambda: same, time.monotonic()+3)
+            self.assertEqual(result["stage"], "primary_changed")
+        click.assert_not_called()
+        post.assert_not_called()
+
+    def test_hidden_process_after_wm_close_is_not_success(self):
+        self.mock(sw, "_login", return_value=True)
+        self.mock(sw, "_foreground", return_value=False)
+        windows = {1: {}}
+        self.mock(sw.wx, "_windows", return_value=windows)
+        self.mock(sw, "_visible", return_value=windows)
+        self.mock(sw.wx, "_select", return_value=[])
+        self.mock(process.user32, "IsWindowEnabled", return_value=True)
+        post = self.mock(process.user32, "PostMessageW", return_value=True)
+        self.mock(process.kernel32, "WaitForSingleObject", return_value=258)
+        result = sw._exit_login(9, 22, 42, windows, lambda: True, time.monotonic()+3)
+        post.assert_called_once_with(1, 0x0010, 0, 0)
+        self.assertEqual(result["stage"], "primary_login_still_running")
+        self.assertFalse(result.get("exited"))
+
     def test_no_relaunch_after_create_failure(self):
         self.create.side_effect = OSError("failed")
         result = self.switch.start(self.req)
@@ -166,8 +222,26 @@ class SwitchTests(unittest.TestCase):
 class TrayTests(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("PyQt5"), "optional PyQt5 fixture")
     def test_isolated_tray_and_saved_account_button(self):
+        self.run_windows({"wx": ("primary_exited", False), "enter": (None, False), "qr": (None, False)})
+
+    @unittest.skipUnless(importlib.util.find_spec("PyQt5"), "optional PyQt5 fixture")
+    def test_isolated_primary_login_and_signed_out_notice(self):
+        cases = {
+            "signed_notice": ("primary_exited", True),
+            "signed_native": ("primary_exited", True),
+            "signed_login": ("primary_exited", False),
+            "signed_question": ("primary_notice_unverified", False),
+            "signed_cancel": ("primary_notice_unverified", False),
+            "signed_disabled": ("primary_notice_unverified", False),
+            "signed_chat": ("primary_login_unverified", False),
+            "signed_changed": ("primary_changed", True),
+        }
+
+        self.run_windows(cases)
+
+    def run_windows(self, cases):
         rpc._capture_primary_shell_pids()
-        for mode in ("wx", "enter", "qr"):
+        for mode, (stage, accepted) in cases.items():
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
                 name = "dshv-test-" + uuid.uuid4().hex
                 h = rpc._SESSIONS[name] = desktop.create_desktop(name)
@@ -183,7 +257,7 @@ class TrayTests(unittest.TestCase):
                     params = dict(pid=pid, exe=instances._image(handle), started=instances._created(handle),
                                   primary=-1, deadline=time.monotonic() + (10 if mode == "wx" else 2))
                     with patch.object(sw, "_clients", side_effect=lambda d: {pid} if d == h else set()):
-                        if mode == "wx":
+                        if stage:
                             run = cap._input_via_worker
                             def isolated(desktop_name, handle, fn, args, timeout_s):
                                 self.assertEqual((desktop_name, handle, fn), ("Default", h, sw._exit_primary))
@@ -193,10 +267,34 @@ class TrayTests(unittest.TestCase):
                                  patch.object(sw, "_clients", side_effect=lambda d: {pid} & process.desktop_processes(d)), \
                                  patch.object(cap, "_input_via_worker", side_effect=isolated), \
                                  patch.object(sw, "_LOCK", "Local\\" + name):
-                                result = controller.exit_primary({})
-                            self.assertEqual(result["stage"], "primary_exited", result)
-                            self.assertTrue(flag.with_suffix(".clicked").exists())
+                                if mode == "signed_notice":
+                                    # Exercise the real scheduled handoff. The mock launcher verifies that
+                                    # the original process is already gone before any desktop is created.
+                                    def create(args):
+                                        self.assertEqual(process.kernel32.WaitForSingleObject(handle, 0), 0)
+                                        return dict(created=True, pid=pid, cleanupToken="private")
+                                    controller.create.side_effect = create
+                                    with patch.object(sw, "_other_client", return_value=False):
+                                        try:
+                                            scheduled = controller.start(dict(name=name+"-new", token="test", exe=params["exe"]))
+                                            self.assertTrue(scheduled["created"], scheduled)
+                                            self.assertTrue(scheduled["wechatSwitch"]["primaryExited"])
+                                            controller.create.assert_called_once()
+                                            result = controller.last_primary_exit
+                                        finally:
+                                            controller._release()
+                                else:
+                                    result = controller.exit_primary({})
+                            self.assertEqual(result["stage"], stage, result)
+                            self.assertEqual(flag.with_suffix(".accepted").exists(), accepted)
+                            self.assertEqual(flag.with_suffix(".clicked").exists(), mode == "wx")
+                            self.assertFalse(flag.with_suffix(".entered").exists())
                             self.assertFalse(flag.with_suffix(".logout").exists())
+                            status = process.kernel32.WaitForSingleObject(handle, 0)
+                            self.assertEqual(status, 0 if stage == "primary_exited" else 258)
+                            if stage == "primary_exited":
+                                method = "tray" if mode == "wx" else "signed_out_notice" if accepted else "login_window"
+                                self.assertEqual(result["method"], method)
                         else:
                             blocked = cap._input_via_worker(name, h, sw._enter, dict(params, primary=h))
                             self.assertEqual(blocked, "check_window")

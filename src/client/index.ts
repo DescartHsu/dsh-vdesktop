@@ -110,7 +110,11 @@ export function install(loader: {
           primary_not_running: '未检测到主桌面微信', primary_changed: '主桌面微信实例已变化，请核对',
           primary_unavailable: '无法检查主桌面', wechat_switch_busy: '正在处理微信，请稍后再试',
           finishing: '正在退出虚拟微信', finished: '任务已结束',
-          primary_busy: '请切离微信并关闭额外窗口后重试', primary_ambiguous: '无法确认唯一的微信托盘，请手动退出微信',
+          primary_busy: '请切离微信并关闭额外窗口后重试', primary_ambiguous: '无法核实唯一的微信进程或托盘，请核对主桌面',
+          primary_login_unverified: '无法识别微信登录页，请核对主桌面窗口',
+          primary_notice_unverified: '未识别为已退出登录提示，请手动核对弹窗',
+          primary_notice_pending: '微信弹窗未关闭，请手动核对',
+          primary_login_still_running: '登录窗口已请求关闭，微信进程仍未确认退出',
           virtual_exit_unconfirmed: '请核对虚拟微信是否已退出', virtual_still_running: '虚拟微信未退出，请核对',
           primary_exit_failed: '未确认退出，请在主桌面托盘手动退出微信', conflict: '已有其他微信实例', invalid_client: '请核对微信安装路径' };
         return h(React.Fragment, null,

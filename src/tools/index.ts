@@ -83,7 +83,7 @@ function buildTools(supervisor: SidecarSupervisor, tasks: ReturnType<typeof atta
     }),
     ({
       name: 'vdesk_desktop_list',
-      description: '列出当前所有 dshv-* 虚拟桌面及最近的定时任务回收检查。lastWechatExit 是插件本次运行期间最近一次虚拟微信退出记录（含 UTC 时间），排查时可直接读取，无需重新运行任务。in_use 表示仍有进程，先用 vdesk_desktop_inspect 核实。',
+      description: '列出当前所有 dshv-* 虚拟桌面及最近的定时任务回收检查。lastPrimaryExit 记录最近一次主桌面微信退出检查，lastWechatExit 记录最近一次虚拟微信退出。排查时核对版本和 UTC 时间，无需重跑任务。记录在插件重启后清空。in_use 表示仍有进程，先用 vdesk_desktop_inspect 核实。',
       parameters: { type: 'object', properties: {} },
       output: OUTPUT_SPEC,
       execute: async () => tasks.list(),

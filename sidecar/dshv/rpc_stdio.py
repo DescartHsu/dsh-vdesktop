@@ -739,6 +739,8 @@ def handle_desktop_list(params):
     result = {"desktops": names, "count": len(names)}
     if _LAST_WECHAT_EXIT:
         result["lastWechatExit"] = _LAST_WECHAT_EXIT.copy()
+    if _SWITCH.last_primary_exit:
+        result["lastPrimaryExit"] = _SWITCH.last_primary_exit.copy()
     return result
 
 

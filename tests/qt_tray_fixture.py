@@ -32,7 +32,37 @@ menu.addAction("关闭声音")
 menu.addAction("锁定")
 menu.addAction("退出登录", lambda: state.with_suffix(".logout").touch())
 menu.addAction("退出微信", exit_app)
-if mode in ("main", "enter", "qr"):
+if mode.startswith("signed_"):
+    app.setQuitOnLastWindowClosed(True)
+    main = QWidget()
+    main.setWindowTitle("微信")
+    main.setGeometry(100, 100, 320, 420)
+    button = QPushButton("菜单" if mode == "signed_chat" else "进入微信", main)
+    button.setGeometry(80, 320, 160, 40)
+    button.clicked.connect(lambda: state.with_suffix(".entered").touch())
+    main.show()
+    if mode == "signed_native":
+        import ctypes as c
+        def native_notice():
+            if c.windll.user32.MessageBoxW(int(main.winId()), "已退出微信登录", "微信", 0) == 1:
+                state.with_suffix(".accepted").touch()
+        QTimer.singleShot(0, native_notice)
+    elif mode != "signed_login":
+        box = QMessageBox(main)
+        box.setWindowTitle("微信")
+        box.setText("是否退出微信登录？" if mode == "signed_question" else "已退出微信登录")
+        ok = box.addButton("OK", QMessageBox.AcceptRole)
+        ok.setEnabled(mode != "signed_disabled")
+        if mode == "signed_cancel":
+            box.addButton("取消", QMessageBox.RejectRole)
+        def accepted():
+            state.with_suffix(".accepted").touch()
+            if mode == "signed_changed":
+                button.setText("菜单")
+        ok.clicked.connect(accepted)
+        box.setModal(True)
+        box.show()
+elif mode in ("main", "enter", "qr"):
     main = QWidget()
     main.setWindowTitle("微信")
     main.setGeometry(100, 100, 550, 380)

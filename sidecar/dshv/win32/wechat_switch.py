@@ -6,8 +6,14 @@ import re
 import time
 import winreg
 
+from .. import __version__
 from . import capture_dual as cap, desktop, instances, popup_access, process, wechat_exit as wx
 
+_user = c.WinDLL("user32", use_last_error=True)
+_user.GetWindow.argtypes = [wt.HWND, wt.UINT]
+_user.GetWindow.restype = wt.HWND
+_LOGIN = {"进入微信", "進入微信", "enterwechat", "enterweixin", "扫码登录",
+          "切换账号", "切换帐号", "switchaccount", "使用其他账号"}
 _kernel = c.WinDLL("kernel32", use_last_error=True)
 _kernel.CreateMutexW.argtypes = [wt.LPVOID, wt.BOOL, wt.LPCWSTR]
 _kernel.CreateMutexW.restype = wt.HANDLE
@@ -70,7 +76,8 @@ def _primary_owner(hdesk, clients):
     if len(clients) == 1:
         return next(iter(clients))
     windows = {pid: wx._windows(hdesk, pid) for pid in clients}
-    candidates = [pid for pid, items in windows.items() if wx.tray.find(items)]
+    candidates = [pid for pid, items in windows.items()
+                  if any(w["class"] not in instances._AUXILIARY for w in items.values())]
     if len(candidates) != 1:
         return None
     pid = candidates[0]
@@ -96,34 +103,142 @@ def _primary_owner(hdesk, clients):
         process.kernel32.CloseHandle(handle)
 
 
-def _busy(hdesk, pid):
+def _foreground(pid):
     foreground = process.user32.GetForegroundWindow()
-    if foreground and process.window_info_fast(foreground)["pid"] == pid:
-        return True
-    for hwnd, info in wx._windows(hdesk, pid).items():
-        if not instances.window_state(hwnd)["visible"] or wx.tray.receiver(hwnd, info):
-            continue
-        if not wx._main(hwnd, info):
-            return True   # extra chat, call, progress, modal or unknown window
-    return False
+    return bool(foreground and process.window_info_fast(foreground)["pid"] == pid)
+
+
+def _visible(windows):
+    return {h: w for h, w in windows.items() if instances.window_state(h)["visible"]
+            and not wx.tray.receiver(h, w)}
+
+
+def _login(hwnd, info):
+    if not wx._main(hwnd, info) or process.user32.IsIconic(hwnd):
+        return False
+    l, t, r, b = process.window_info(hwnd)["rect"]
+    return (0 < r-l <= 750 and 0 < b-t <= 1050
+            and any(wx._label(text) in _LOGIN and w > 0 and h > 0
+                    and l <= x+w//2 < r and t <= y+h//2 < b
+                    for text, x, y, w, h, _ in popup_access.read_buttons(hwnd)))
+
+
+def _notice(hwnd, login):
+    """Only an informational, already-signed-out dialog. Never accept a question."""
+    info = process.window_info(hwnd)
+    native = info["class"] == "#32770"
+    if (not (native or re.fullmatch(r"Qt\w*QWindow\w*", info["class"]))
+            or wx._label(info["title"]) not in {"", "微信", "wechat", "weixin"}
+            or not process.user32.IsWindowEnabled(hwnd) or process.user32.IsIconic(hwnd)):
+        return None
+    owner = _user.GetWindow(hwnd, 4)  # GW_OWNER; some frameless Qt dialogs have no owner.
+    thread = process.user32.GetWindowThreadProcessId(hwnd, None)
+    if (owner and owner != login) or (not owner and (
+            not thread or thread != process.user32.GetWindowThreadProcessId(login, None))):
+        return None
+    rows = popup_access.read_popup(hwnd)
+    buttons = popup_access.read_buttons(hwnd)
+    if len(buttons) != 1 or buttons[0] not in rows[1:]:
+        return None
+    text, x, y, w, h, enabled = buttons[0]
+    if not enabled or wx._label(text) not in {"ok", "确定"} or w <= 0 or h <= 0:
+        return None
+    # A native message box may expose both a child and its identical MSAA proxy.
+    labels = [wx._label(row[0]) for row in dict.fromkeys(rows) if row[0].strip() and row != buttons[0]
+              and wx._label(row[0]) not in {"微信", "wechat", "weixin"}]
+    if labels not in (["已退出微信登录"], ["已退出微信登录。"]):
+        return None
+    l, t, r, b = info["rect"]
+    if not (l <= x < x+w <= r and t <= y < y+h <= b):
+        return None
+    button = None
+    if native:
+        # Windows can assign IDCANCEL even to a single OK button. Match the
+        # actual control, accessible name and bounds instead of a command ID.
+        children = [h for h in wx.tray._children(hwnd) if process.window_info_fast(h)["class"] == "Button"]
+        if len(children) != 1:
+            return None
+        button = children[0]
+        control = process.window_info(button)
+        if (not control["visible"] or not process.user32.IsWindowEnabled(button)
+                or control["title"] != text or control["rect"] != [x, y, x+w, y+h]):
+            return None
+    return button, (hwnd, info["rect"]), (x+w//2, y+h//2)
+
+
+def _exit_login(hdesk, pid, handle, visible, guard, deadline):
+    """No tray. Only dismiss the exact notice, then re-identify the same login."""
+    def unchanged(expected):
+        windows = wx._windows(hdesk, pid)
+        return (not wx._select(windows) and _visible(windows) == expected
+                and guard() and not _foreground(pid) and time.monotonic() < deadline)
+
+    logins = [h for h, w in visible.items() if _login(h, w)]
+    if len(logins) != 1:
+        return dict(stage="primary_login_unverified")
+    login = logins[0]
+    if len(visible) == 2:
+        dialog = next(h for h in visible if h != login)
+        notice = _notice(dialog, login)
+        if not notice:
+            return dict(stage="primary_notice_unverified")
+        if (not _login(login, visible[login]) or _notice(dialog, login) != notice
+                or not unchanged(visible)):
+            return dict(stage="primary_changed")
+        button, popup, point = notice
+        if button:
+            sent = (process.user32.IsChild(dialog, button) and process.window_info_fast(button)["pid"] == pid
+                    and process.user32.PostMessageW(button, 0x00F5, 0, 0))  # BM_CLICK
+        else:
+            sent = wx._click(hdesk, pid, handle, popup, point, deadline)
+        if not sent:
+            return dict(stage="primary_notice_pending")
+        until = min(deadline, time.monotonic()+3)
+        while process.user32.IsWindowVisible(dialog):
+            if time.monotonic() >= until:
+                return dict(stage="primary_notice_pending")
+            time.sleep(.08)
+        if process.kernel32.WaitForSingleObject(handle, 150) == 0:
+            return dict(exited=True, method="signed_out_notice")
+
+    remaining = {login: visible[login]}
+    if (not unchanged(remaining) or not process.user32.IsWindowEnabled(login)
+            or not _login(login, remaining[login]) or not unchanged(remaining)):
+        return dict(stage="primary_changed")
+    if process.user32.PostMessageW(login, 0x0010, 0, 0):  # WM_CLOSE, never click a login action
+        wait_ms = max(0, min(6000, int((deadline-time.monotonic())*1000)))
+        if process.kernel32.WaitForSingleObject(handle, wait_ms) == 0:
+            return dict(exited=True, method="signed_out_notice" if len(visible) == 2 else "login_window")
+    return dict(stage="primary_login_still_running")
 
 
 def _exit_primary(hdesk, params):
-    # The only path to primary exit. Require one known tray, full menu label,
-    # stable executable, and a fresh creation time before every action.
+    # Logged-in clients still require one known tray and a verified menu label.
     pid, exe = params["pid"], params["exe"]
     handle = process.kernel32.OpenProcess(0x101000, False, pid)
     if not handle:
-        return {"stage": "primary_ambiguous"}
+        return dict(stage="primary_ambiguous", reason="process_unavailable")
     try:
         def guard():
-            return (instances._image(handle) == exe and _primary_owner(hdesk, _clients(hdesk)) == pid
+            return (process.kernel32.WaitForSingleObject(handle, 0) == 258
+                    and instances._image(handle) == exe and _primary_owner(hdesk, _clients(hdesk)) == pid
                     and instances._created(handle) == params["started"] != 0)
-        if not guard() or _busy(hdesk, pid):
+        if not guard():
+            return {"stage": "primary_changed"}
+        windows = wx._windows(hdesk, pid)
+        visible = _visible(windows)
+        if _foreground(pid) or len(visible) > 2:
             return {"stage": "primary_busy"}
-        targets = wx._select(wx._windows(hdesk, pid))
+        targets = wx._select(windows)
+        if not targets and visible:
+            try:
+                return _exit_login(hdesk, pid, handle, visible, guard, params["deadline"])
+            except (OSError, RuntimeError):
+                return {"stage": "primary_login_unverified"}
+        if len(visible) > 1 or any(not wx._main(h, w) for h, w in visible.items()):
+            return {"stage": "primary_busy"}
         if len(targets) != 1 or targets[0][1] == "shell":
-            return {"stage": "primary_ambiguous"}
+            return dict(stage="primary_ambiguous", reason="tray_not_unique" if targets else "tray_missing")
         scope = wx._PrimaryExit(hdesk, pid, handle, guard)
         return wx._attempt(hdesk, scope, pid, {pid: handle}, params["deadline"])
     finally:
@@ -189,14 +304,7 @@ def _close_login(hdesk, state):
     if len(visible) != 1:
         return False
     hwnd, info = visible[0]
-    if not wx._main(hwnd, info):
-        return False
-    l, t, r, b = process.window_info(hwnd)["rect"]
-    if r-l > 750 or b-t > 1050:
-        return False
-    labels = {wx._label(item[0]) for item in popup_access.read_buttons(hwnd)}
-    if not labels.intersection({"进入微信", "進入微信", "enterwechat", "enterweixin", "扫码登录",
-                                "切换账号", "切换帐号", "switchaccount", "使用其他账号"}):
+    if not _login(hwnd, info):
         return False
     if (_clients(hdesk) != {pid} or _identity(pid, state["exe"]) != state["started"]
             or hwnd not in wx._windows(hdesk, pid) or time.monotonic() >= state["deadline"]):
@@ -228,20 +336,22 @@ def _quit_primary(primary, exe=None):
         return dict(stage="primary_not_running")
     pid = _primary_owner(primary, clients)
     if not pid:
-        return dict(stage="primary_ambiguous")
+        return dict(stage="primary_ambiguous", reason="multiple_clients")
     if exe is None:
         exe = _running_path(pid)
         if not _installed(exe):
             return dict(stage="invalid_client")
     started = _identity(pid, exe)
     if not started:
-        return dict(stage="primary_ambiguous")
+        return dict(stage="primary_ambiguous", reason="identity_unverified")
     result = cap._input_via_worker("Default", primary, _exit_primary, dict(
         pid=pid, exe=exe, started=started, deadline=time.monotonic()+17), timeout_s=19)
     if result.get("exited"):
-        return dict(stage="primary_exited" if not _clients(primary) else "primary_changed")
+        return dict(stage="primary_exited" if not _clients(primary) else "primary_changed",
+                    method=result.get("method", "tray"))
     reason = result["stage"]
-    return dict(stage=reason if reason.startswith("primary_") else "primary_exit_failed", reason=reason)
+    return dict(stage=reason if reason.startswith("primary_") else "primary_exit_failed",
+                reason=result.get("reason", reason))
 
 
 class Switch:
@@ -251,6 +361,18 @@ class Switch:
         self.primary = primary
         self.sessions = sessions
         self.active = None
+        self.last_primary_exit = None
+
+    def _quit(self, primary, exe=None):
+        try:
+            outcome = _quit_primary(primary, exe)
+        except Exception:
+            outcome = dict(stage="primary_exit_failed")
+        self.last_primary_exit = dict(
+            version=__version__, at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            source="owner" if exe is None else "schedule",
+            **{k: outcome[k] for k in ("stage", "reason", "method") if k in outcome})
+        return outcome
 
     def _release(self):
         active, self.active = self.active, None
@@ -265,7 +387,7 @@ class Switch:
         if not lock:
             return dict(stage="wechat_switch_busy")
         try:
-            return _quit_primary(self.primary())
+            return self._quit(self.primary())
         except Exception:
             return dict(stage="primary_exit_failed")
         finally:
@@ -297,7 +419,7 @@ class Switch:
             if (not primary or name.casefold() in {n.casefold() for n in desktop.enumerate_desktops()}
                     or name.casefold() in {n.casefold() for n in self.sessions} or _other_client()):
                 return blocked("conflict")
-            outcome = _quit_primary(primary, exe)
+            outcome = self._quit(primary, exe)
             if outcome["stage"] not in ("primary_exited", "primary_not_running"):
                 return blocked(**outcome)
             state["primaryExited"] = outcome["stage"] == "primary_exited"
